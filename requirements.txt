@@ -1,0 +1,4 @@
+argon2-cffi>=25.1
+att-gateway-api @ https://github.com/JoshDev/att-gateway-api/archive/c1c1f8d1f748ab9270cab840749adcf5ef3eaf0f.zip
+beautifulsoup4>=4.13
+cryptography>=44
