@@ -22,8 +22,9 @@ from argon2.exceptions import VerificationError, InvalidHashError
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from siem_history import DashboardPoller, GatewayReader, init_history, poll_lock
+from siem_history import DashboardPoller, GatewayReader, PollLockUnavailable, init_history, poll_lock
 from siem_sealed import LockedError, UnlockedHistory, Vault, create_vault, seed_image
+from siem_storage import clear_plain_database, storage_usage
 
 
 COOKIE = "home_siem_session"
@@ -165,6 +166,7 @@ class LocalSetup:
         self.csrf = secrets.token_urlsafe(32)
         self.sessions = {}
         self.gateway_access = set()
+        self.clear_review = None
         self.next_login = 0.0
         self.failures = 0
         self.history = self.poller = self.worker = self.stop = None
@@ -215,6 +217,7 @@ class LocalSetup:
 
     def activate(self):
         self.close()
+        self.clear_review = None
         with self.auth_lock:
             self.gateway_access.clear()
         source = self.settings.get("source", "gateway")
@@ -235,7 +238,8 @@ class LocalSetup:
             self.worker = Thread(target=self.history.monitor, args=(self.stop,), daemon=True)
             self.worker.start()
         if source == "gateway" and not self.args.view_only:
-            args = SimpleNamespace(gateway=self.settings.get("gateway", self.args.gateway), interval=self.args.interval, timeout=40,
+            args = SimpleNamespace(gateway=self.settings.get("gateway", self.args.gateway),
+                                   interval=self.settings.get("poll_interval", self.args.interval), timeout=40,
                                    firewall_timeout=12, baseline_days=3, spike_factor=3.0, spike_min=20, once=False)
             self.poller = DashboardPoller(self.history.vault if self.history else None,
                                           self.root / "siem-history.lock", args, db_path=self.database)
@@ -350,15 +354,18 @@ class LocalSetup:
             handler.send_header("Set-Cookie", f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}")
         handler.end_headers()
 
-    def form(self, action, fields, button):
-        submit = f'<div class="setup-actions"><button>{button}</button></div>' if button else ""
+    def form(self, action, fields, button, *, button_class=""):
+        css = f' class="{button_class}"' if button_class else ""
+        submit = f'<div class="setup-actions"><button{css}>{button}</button></div>' if button else ""
         return (f'<form method="post" action="/setup"><input type="hidden" name="token" value="{self.csrf}">'
                 f'<input type="hidden" name="action" value="{action}">{fields}{submit}</form>')
 
-    def page(self, handler, message="", *, status=200):
+    def page(self, handler, message="", *, status=200, clear_review=None):
         session = self.session(handler)
         stage = self.settings.get("stage")
         step = ""
+        view = "setup-wizard"
+        description = ""
         if not stage:
             step, title = "Step 1 of 3", "Create Local Admin"
             form = self.form("account", setup_field("username", "Username", "e.g. home-admin",
@@ -366,6 +373,8 @@ class LocalSetup:
                              + password_field("password", "Password (12+ characters)", new=True), "Create Account")
         elif not session:
             title = "Sign In to Home SIEM"
+            view = "setup-signin"
+            description = "Use the local account you created during setup."
             form = self.form("login", setup_field("username", "Username", "Your SIEM username",
                                                  'maxlength="40" autocomplete="username" required')
                              + password_field("password", "Password").replace('autocomplete="off"', 'autocomplete="current-password"'),
@@ -376,19 +385,107 @@ class LocalSetup:
         elif stage == "encryption" or self.settings.get("pending"):
             step, title = "Step 3 of 3", "Protect Stored History"
             form = self.encryption_form()
+        elif clear_review is not None:
+            step, title = "Step 2 of 2", "Confirm Clear History"
+            form = self.clear_confirmation(clear_review)
         else:
-            title = "SIEM Setup and Status"
+            title, view = "Settings", "setup-settings"
+            description = "Manage gateway polling, stored history, and your local account."
             form = self.status_page(needs_code=self.gateway_needs_code(handler))
         step_label = f'<p class="setup-step">{step}</p>' if step else ""
+        subtitle = f'<p class="setup-description">{description}</p>' if description else ""
+        back = ('<a class="settings-back" href="/history-overview" aria-label="Back to dashboard" '
+                'title="Back to dashboard"><span aria-hidden="true">←</span></a>'
+                if view == "setup-settings" and not self.gateway_needs_code(handler) else "")
+        signin = view == "setup-signin"
+        visual = ('<div class="signin-visual" aria-hidden="true">'
+                  '<div class="signin-radar"><i></i><i></i><i></i><img src="/home-siem.ico" alt=""></div>'
+                  '<div class="signin-pips"><i></i><i></i><i></i><i></i><i></i></div></div>') if signin else ""
+        credit = '<p class="signin-credit">Created by <a href="https://github.com/Jerryisnotsus" target="_blank" rel="noopener noreferrer">Jerryisnotsus</a></p>' if signin else ""
         flash = f'<p role="status" class="notice">{escape(message)}</p>' if message else ""
         nonce = secrets.token_urlsafe(24)
         raw = f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
         <title>{title} · Home SIEM</title><style>
-        :root{{color-scheme:dark;font:14px/1.45 system-ui;background:#080e17;color:#e8f0fa}}
+        :root{{color-scheme:dark;font:14px/1.45 "Segoe UI",system-ui,sans-serif;background:#080e17;color:#e8f0fa}}
         *{{box-sizing:border-box}}
-        main{{width:min(450px,calc(100% - 28px));margin:8vh auto;padding:20px;background:#101b29;border:1px solid #30445c;border-radius:14px}}
+        body{{margin:0}}
+        main{{width:min(450px,calc(100% - 28px));margin:clamp(18px,8vh,70px) auto;padding:24px;
+            background:#101b29;border:1px solid #30445c;border-radius:15px}}
+        .setup-signin{{position:relative;width:min(900px,calc(100% - 36px));min-height:430px;padding:0;
+            overflow:hidden;display:grid;grid-template-columns:minmax(300px,1fr) 1.12fr;
+            align-items:center;box-shadow:0 22px 54px #0007}}
+        .setup-signin .setup-content{{position:relative;z-index:1;padding:clamp(24px,4vw,46px);max-width:480px}}
+        .setup-signin h1{{font-size:clamp(23px,3vw,30px);letter-spacing:-.035em}}
+        .signin-credit{{font-size:.95rem;margin:24px 0 0;color:#a9bdce}}
+        .signin-credit a{{color:#e8f0fa;font-weight:700;text-underline-offset:3px}}
+        .signin-visual{{position:absolute;inset:0 0 0 46%;clip-path:polygon(19% 0,100% 0,100% 100%,0 100%);
+            display:grid;place-items:center;overflow:hidden;background:
+            radial-gradient(ellipse at 62% 44%,#1b756c88,transparent 65%),linear-gradient(145deg,#102b3b,#07131d 80%)}}
+        .signin-visual::before{{content:"";position:absolute;inset:0;background:
+            linear-gradient(#75dfd018 1px,transparent 1px),linear-gradient(90deg,#75dfd018 1px,transparent 1px);
+            background-size:29px 29px;transform:skewX(-10deg) scale(1.12)}}
+        .signin-radar{{position:relative;width:clamp(165px,25vw,260px);aspect-ratio:1;margin-left:12%;
+            display:grid;place-items:center;border-radius:50%;border:1px solid #79dec45f;
+            background:radial-gradient(circle,#204f5355,#07131d8c 73%);box-shadow:0 0 55px #52d2ad32}}
+        .signin-radar::before{{content:"";position:absolute;inset:0;border-radius:50%;opacity:.65;
+            background:conic-gradient(from 0deg,transparent 235deg,#66e6bc55 358deg,transparent 360deg);
+            animation:signin-sweep 16s linear infinite}}
+        .signin-radar>i{{position:absolute;inset:13%;border:1px solid #a2f4dc42;border-radius:50%;pointer-events:none}}
+        .signin-radar>i:nth-child(2){{inset:27%;border-style:dashed}}
+        .signin-radar>i:nth-child(3){{inset:-11%;border-color:#5bd9b642;animation:signin-pulse 7s ease-in-out infinite}}
+        .signin-radar img{{position:relative;width:29%;height:29%;filter:drop-shadow(0 0 14px #37c9ab88)}}
+        .signin-pips{{position:absolute;right:10%;bottom:13%;display:flex;gap:5px;align-items:end;height:28px}}
+        .signin-pips i{{width:4px;height:100%;border-radius:5px;background:#7de9bf;opacity:.55;transform-origin:bottom;
+            animation:signin-pips 5s ease-in-out infinite alternate}}
+        .signin-pips i:nth-child(2n){{animation-delay:-1.8s}}
+        .signin-pips i:nth-child(3n){{animation-delay:-3s}}
+        @keyframes signin-sweep{{to{{transform:rotate(360deg)}}}}
+        @keyframes signin-pulse{{50%{{transform:scale(1.08);opacity:.35}}}}
+        @keyframes signin-pips{{0%,100%{{transform:scaleY(.3)}}50%{{transform:scaleY(1)}}}}
+        @media(max-width:650px){{
+            .setup-signin{{width:min(440px,calc(100% - 28px));display:block;min-height:0}}
+            .signin-visual{{display:none}}
+        }}
+        @media(prefers-reduced-motion:reduce){{
+            .signin-radar::before,.signin-radar>i,.signin-pips i{{animation:none}}
+        }}
+        .setup-heading{{display:flex;align-items:center;gap:13px;padding-bottom:15px;margin-bottom:15px;border-bottom:1px solid #27394b}}
+        .setup-logo{{width:42px;height:42px;flex:none;object-fit:contain;background:#102d33;border:1px solid #35575b;border-radius:12px;padding:7px}}
+        .setup-description{{margin:4px 0 0}}
+        .setup-signin form{{gap:15px}}
+        .setup-signin .setup-actions button{{width:100%;min-height:42px}}
+        .setup-settings{{width:min(800px,calc(100% - 28px));margin:clamp(18px,5vh,44px) auto;background:none;border:0;padding:0}}
+        .setup-settings .setup-heading{{margin-bottom:17px}}
+        .settings-back{{display:grid;place-items:center;flex:none;width:40px;height:40px;
+            border:1px solid #35575b;border-radius:10px;background:#102d33;
+            font-size:1.35rem;text-decoration:none}}
+        .settings-back:hover{{background:#194447}}
+        .settings-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}}
+        .settings-card{{min-width:0;margin:0;padding:16px;background:#101b29;border:1px solid #30445c;border-radius:12px}}
+        .settings-card h2{{font-size:1rem;margin:0 0 9px}}
+        .settings-summary,.settings-account{{grid-column:1 / -1}}
+        .settings-summary dl{{grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:14px}}
+        .settings-summary dl>div{{min-width:0;padding:9px;background:#0b1521;border:1px solid #26374a;border-radius:7px}}
+        .settings-summary dt{{font-size:.76rem;margin-bottom:4px}}
+        .settings-summary dd{{font-size:.9rem}}
+        .settings-summary a{{display:inline-flex;align-items:center;padding:7px 10px;border:1px solid #3b746d;
+            border-radius:7px;text-decoration:none;font-weight:650;background:#153435}}
+        .settings-account{{display:flex;align-items:center;justify-content:space-between;gap:12px}}
+        .settings-account h2{{margin-bottom:2px}}
+        .settings-account p,.settings-account form{{margin:0}}
+        button.danger{{background:#a93444;border-color:#ee7182;color:#fff4f5}}
+        .signout-dialog{{width:min(360px,calc(100% - 28px));padding:19px;background:#101b29;
+            color:#e8f0fa;border:1px solid #44556b;border-radius:12px}}
+        .signout-dialog::backdrop{{background:#050b14b8}}
+        .signout-dialog h2{{margin:0}}
+        .signout-dialog-actions{{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}}
+        .signout-dialog-actions form{{margin:0}}
+        @media(max-width:620px){{
+            .settings-grid{{grid-template-columns:minmax(0,1fr)}}
+            .settings-summary dl{{grid-template-columns:repeat(2,minmax(0,1fr))}}
+        }}
         .setup-step{{margin:0 0 4px;color:#89dace;font-size:.82rem;font-weight:650}}
-        h1{{font-size:1.45rem;margin:0 0 12px}} p{{color:#b9cada;margin:8px 0}} a{{color:#85e2d1}}
+        h1{{font-size:1.45rem;margin:0;line-height:1.2}} p{{color:#b9cada;margin:8px 0}} a{{color:#85e2d1}}
         form{{display:grid;gap:9px;margin:12px 0}} form:last-child{{margin-bottom:0}}
         label{{display:grid;gap:4px}} input,button{{font:inherit;padding:8px 10px;border-radius:7px;border:1px solid #47607a}}
         input{{width:100%;min-width:0}}
@@ -397,6 +494,14 @@ class LocalSetup:
         .setup-actions{{display:flex;flex-wrap:wrap;gap:7px}} .subtle,[data-browse-usb]{{background:#192b3d;color:#e4eef9}}
         main details{{margin:10px 0;border-top:1px solid #30445c;padding-top:8px}}
         summary{{cursor:pointer;color:#b9cada}}
+        .storage-block{{border-top:1px solid #30445c;padding-top:10px;margin-top:12px}}
+        .settings-card>.storage-block{{border:0;margin:0;padding:0}}
+        .storage-heading{{display:flex;justify-content:space-between;gap:10px;align-items:baseline}}
+        .storage-meter{{display:block;width:100%;height:12px;accent-color:#77dfc9;margin:7px 0}}
+        .storage-block small{{color:#b9cada}}
+        .storage-block label:has([type=checkbox]){{display:flex;align-items:center;gap:7px}}
+        .storage-block input[type=checkbox]{{width:auto}}
+        form:has([value=clear-confirm]) button{{background:#ffd1cb;color:#681e18;border-color:#ee8080}}
         .notice{{color:#ffda9c}} dl{{display:grid;grid-template-columns:auto minmax(0,1fr);gap:5px 12px;margin:0 0 12px}}
         dt{{color:#b9cada}} dd{{margin:0;font-weight:650;overflow-wrap:anywhere}}
         .notice:empty{{margin:0}}
@@ -408,8 +513,13 @@ class LocalSetup:
             border-radius:50%;animation:busy-spin .75s linear infinite;flex:none}}
         @keyframes busy-spin{{to{{transform:rotate(360deg)}}}}
         @media(prefers-reduced-motion:reduce){{.setup-busy::before{{animation:none}}}}
-        </style><main>{step_label}<h1>{title}</h1>{flash}<p id="setup-busy" class="setup-busy" role="status" hidden></p>
-        <p id="picker-message" class="notice" role="status"></p>{form}</main>
+        :focus-visible{{outline:2px solid #8ae7d3;outline-offset:2px}}
+        </style><main class="{view}"><div class="setup-content"><header class="setup-heading">
+        {back}
+        <img class="setup-logo" src="/home-siem.ico" width="42" height="42" alt="">
+        <div>{step_label}<h1>{title}</h1>{subtitle}</div></header>
+        {flash}<p id="setup-busy" class="setup-busy" role="status" hidden></p>
+        <p id="picker-message" class="notice" role="status"></p>{form}{credit}</div>{visual}</main>
         <script nonce="{nonce}">
         const indicator = document.getElementById('setup-busy');
         let locked = null;
@@ -426,14 +536,19 @@ class LocalSetup:
         }}
         window.addEventListener('pageshow', ready);
         document.addEventListener('submit', event => {{
+            if (event.target.method === 'dialog') return;
             if (locked) {{ event.preventDefault(); return; }}
             const action = event.target.elements.action?.value;
             const messages = {{connect:'Connecting to the gateway…', encrypt:'Preparing encrypted history…',
                 unlock:'Checking the USB key…', account:'Creating your account…', login:'Signing in…',
-                poll:'Starting gateway polling…'}};
+                poll:'Starting gateway polling…', 'clear-confirm':'Clearing saved history…'}};
             busy(messages[action] || 'Saving…');
         }});
         document.addEventListener('click', async event => {{
+            if (event.target.closest('[data-confirm-signout]') && !locked) {{
+                document.getElementById('signout-dialog').showModal();
+                return;
+            }}
             const browse = event.target.closest('[data-browse-usb]');
             if (!browse || locked) return;
             const keyFile = browse.dataset.browseUsb === 'key';
@@ -471,7 +586,7 @@ class LocalSetup:
         handler.send_header("X-Frame-Options", "DENY")
         handler.send_header("Referrer-Policy", "same-origin")
         handler.send_header("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
-                            "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+                            "img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         handler.send_header("Content-Length", str(len(raw)))
         handler.end_headers()
         handler.wfile.write(raw)
@@ -499,6 +614,103 @@ class LocalSetup:
                 '<p>The vault protects stored logs. Plain SQLite history and downloaded exports remain readable by anyone with file access. '
                 'Anyone with the USB key and vault file can unlock the history.</p></details>')
 
+    def storage_page(self):
+        path = self.history.vault.path if self.history else self.database
+        try:
+            total, reusable = storage_usage(path)
+        except (OSError, sqlite3.Error):
+            return '<section class="storage-block"><strong>Database Storage</strong><p>Size unavailable.</p></section>'
+        chart = (f'<meter class="storage-meter" min="0" max="{total}" value="{total-reusable}" '
+                 'aria-label="Allocated database space in use"></meter>') if total else ""
+        reuse_text = ("No reusable space inside the database" if not reusable else
+                      "Less than 0.1 MiB reusable inside the database" if reusable < 104858 else
+                      f"{reusable / 1048576:,.1f} MiB reusable inside the database")
+        options = ('<label><input type="checkbox" name="keep_watchlist" value="yes" checked>Keep watchlist</label>'
+                   '<label><input type="checkbox" name="keep_devices" value="yes" checked>Keep device history</label>'
+                   '<p>Trusted devices, device comments, and detection settings are always kept.</p>')
+        return (f'<section class="storage-block"><div class="storage-heading"><strong>Database Storage</strong>'
+                f'<span>{total / 1048576:,.1f} MiB on disk</span></div>{chart}'
+                f'<small>{reuse_text}</small>'
+                '<details><summary>Clear History</summary><p>Step 1 of 2 · Choose what to keep.</p>'
+                + self.form("clear-review", options, "Review What Will Be Cleared") + '</details></section>')
+
+    def polling_settings(self):
+        interval = self.settings.get("poll_interval", self.args.interval)
+        field = setup_field("interval", "Seconds between polls", "e.g. 60",
+                            f'type="number" min="1" max="86400" step="1" value="{interval}" required',
+                            detail="This changes polling started from the dashboard. Feed failures still use backoff.")
+        return (f'<details><summary>Change Poll Interval · {interval} s</summary>'
+                + self.form("poll-interval", field, "Save Poll Interval") + '</details>')
+
+    def clear_confirmation(self, review):
+        _, _, nonce, keep_watchlist, keep_devices = review
+        keep_watch = "Keep the watchlist." if keep_watchlist else "Delete the watchlist."
+        keep_device = "Keep device history." if keep_devices else "Keep only the latest observation for each trusted device."
+        fields = (f'<input type="hidden" name="confirmation" value="{nonce}">'
+                  '<p>Delete saved connections, firewall events, alerts, incidents, and audit history from the active database. '
+                  'Trusted devices, device comments, and settings stay. Local backups and capture files are untouched.</p>'
+                  f'<ul><li>{keep_watch}</li><li>{keep_device}</li></ul>'
+                  '<p>Polling will stop. You’ll need the Device Access Code to start it again.</p>'
+                  + setup_field("phrase", "Confirmation", "Type CLEAR HISTORY", 'required maxlength="30"')
+                  + password_field("password", "Your SIEM Password"))
+        return self.form("clear-confirm", fields, "Permanently Clear History") + self.form("clear-cancel", "", "Cancel")
+
+    def erase_history(self, *, keep_watchlist, keep_devices):
+        if self.history is not None:
+            with self.history.read_db():
+                pass
+        self.close_re550()
+        if self.poller is not None:
+            previous = self.poller
+            previous.close()
+            self.poller = DashboardPoller(previous.vault, previous.lock_path, previous.args, db_path=previous.db_path)
+        with self.auth_lock:
+            self.gateway_access.clear()
+        options = {"keep_watchlist": keep_watchlist, "keep_devices": keep_devices}
+        try:
+            with poll_lock(self.root / "siem-history.lock"):
+                if self.history is not None:
+                    return self.history.clear_history(**options)
+                return clear_plain_database(self.database, **options)
+        except PollLockUnavailable:
+            raise ValueError("Stop the standalone history poller before clearing history.") from None
+
+    def confirm_storage_action(self, handler, fields, session):
+        if fields["action"] == "clear-review":
+            self.clear_review = (session, monotonic() + 300, secrets.token_urlsafe(24),
+                                 fields.get("keep_watchlist") == "yes", fields.get("keep_devices") == "yes")
+            self.page(handler, clear_review=self.clear_review)
+            return
+        review = self.clear_review
+        if (not review or review[0] != session or monotonic() >= review[1]
+                or not compare_digest(review[2].encode(), fields.get("confirmation", "").encode())):
+            raise ValueError("Start a new Clear History review.")
+        message = ""
+        if fields.get("phrase", "").strip() != "CLEAR HISTORY":
+            message = "Type CLEAR HISTORY to confirm."
+        elif monotonic() < self.next_login:
+            message = "Wait before trying your password again."
+        else:
+            password = fields.get("password", "")
+            try:
+                accepted = 0 < len(password) <= 256 and self.hasher.verify(self.settings["password"], password)
+            except (VerificationError, InvalidHashError):
+                accepted = False
+            if not accepted:
+                self.failures += 1
+                self.next_login = monotonic() + min(30, 2 ** min(self.failures - 1, 5))
+                message = "Incorrect SIEM password."
+        if message:
+            self.page(handler, message, status=400, clear_review=review)
+            return
+        self.clear_review = None
+        self.failures = 0
+        compacted = self.erase_history(keep_watchlist=review[3], keep_devices=review[4])
+        message = "History cleared. Trusted devices and settings were kept."
+        if not compacted:
+            message += " SQLite can reuse the freed space."
+        self.page(handler, message)
+
     def status_page(self, *, needs_code=False):
         connected = self.poller.status[0] if self.poller else "inactive"
         protected = self.settings.get("protected")
@@ -516,8 +728,12 @@ class LocalSetup:
         except (LockedError, OSError, sqlite3.Error):
             if self.history:
                 protection += " · Locked"
-        details = (f'<dl><dt>Data Source</dt><dd>AT&amp;T BGW320</dd><dt>Gateway Polling</dt><dd>{escape(connected.title())}</dd>'
-                   f'<dt>Encryption</dt><dd>{escape(protection)}</dd><dt>Latest Successful Read</dt><dd>{escape(latest or "Unavailable")}</dd></dl>')
+        polling_labels = {"waiting": "Waiting for code", "starting": "Connecting", "running": "Active",
+                          "error": "Needs attention", "inactive": "Off"}
+        details = ('<dl><div><dt>Gateway</dt><dd>AT&amp;T BGW320</dd></div>'
+                   f'<div><dt>Polling</dt><dd>{polling_labels.get(connected, "Unavailable")}</dd></div>'
+                   f'<div><dt>Encryption</dt><dd>{escape(protection)}</dd></div>'
+                   f'<div><dt>Latest Read</dt><dd>{escape(latest or "—")}</dd></div></dl>')
         unlock = ""
         if self.history and protected and not needs_code:
             needs_passphrase = self.history.require_passphrase
@@ -531,13 +747,27 @@ class LocalSetup:
             unlock = ('<details><summary>Use a Different USB Path</summary>'
                       '<p>Select the .pem key file that Home SIEM created on your USB drive.</p>'
                       + self.form("unlock", fields, "Use Key" if needs_passphrase else None) + '</details>')
-        destination = ('<a href="/">Enter Device Access Code</a>' if needs_code or (self.poller and connected != "running")
-                       else '<a href="/history-overview">Open Dashboard</a>')
-        options = '<details><summary>Change Data Source</summary>' + self.gateway_form() + '</details>'
+        destination = ('<a href="/">Enter Device Access Code</a>'
+                       if needs_code or (self.poller and connected != "running") else "")
+        options = '<details><summary>Change Gateway Address</summary>' + self.gateway_form() + '</details>'
         encryption = '<details><summary>Set Up USB Encryption</summary>' + self.encryption_form() + '</details>'
-        return (details + f'<p>{destination}</p>' + unlock
-                + options + ("" if self.settings.get("protected") or needs_code else encryption)
-                + self.form("logout", "", "Sign Out"))
+        storage = ("<p>Enter the Device Access Code to manage stored history.</p>" if needs_code else
+                   self.storage_page() + unlock + ("" if protected else encryption))
+        interval = "" if needs_code else self.polling_settings()
+        username = escape(self.settings.get("username", ""))
+        signout = (f'<dialog id="signout-dialog" class="signout-dialog" aria-labelledby="signout-title">'
+                   '<h2 id="signout-title">Sign out of Home SIEM?</h2>'
+                   '<p>You’ll need to sign in again to view the dashboard.</p><div class="signout-dialog-actions">'
+                   '<form method="dialog"><button class="subtle" autofocus>Cancel</button></form>'
+                   + self.form("logout", "", "Sign Out", button_class="danger")
+                   + '</div></dialog>')
+        return ('<div class="settings-grid">'
+                f'<section class="settings-card settings-summary"><h2>Connection Status</h2>{details}{destination}</section>'
+                f'<section class="settings-card"><h2>Gateway</h2>{interval}{options}</section>'
+                f'<section class="settings-card"><h2>Storage &amp; USB</h2>{storage}</section>'
+                f'<section class="settings-card settings-account"><div><h2>Local Account</h2><p>{username}</p></div>'
+                '<button class="danger" type="button" data-confirm-signout aria-haspopup="dialog">Sign Out</button>'
+                f'{signout}</section></div>')
 
     def get(self, handler, path):
         if path == "/setup":
@@ -630,11 +860,32 @@ class LocalSetup:
                     self.gateway_access.discard(session)
                 self.redirect(handler, "/setup", logout=True)
                 return
+            if action == "clear-cancel":
+                if self.clear_review and self.clear_review[0] == session:
+                    self.clear_review = None
+                self.redirect(handler, "/setup")
+                return
             if self.settings.get("pending") and action != "encrypt":
                 raise ValueError("Finish the pending encryption setup first.")
-            if (stage == "done" and not self.settings.get("pending") and action in ("encrypt", "unlock")
+            if (stage == "done" and not self.settings.get("pending")
+                    and action in ("encrypt", "unlock", "clear-review", "clear-confirm", "poll-interval")
                     and self.gateway_needs_code(handler)):
                 raise ValueError("Enter the Gateway Device Access Code first.")
+            if action == "poll-interval" and stage == "done":
+                try:
+                    seconds = int(fields.get("interval", ""))
+                except ValueError:
+                    seconds = 0
+                if not 1 <= seconds <= 86400:
+                    raise ValueError("Enter a poll interval from 1 to 86,400 seconds.")
+                self.save(poll_interval=seconds)
+                if self.poller is not None:
+                    self.poller.set_interval(seconds)
+                self.page(handler, f"Poll interval set to {seconds} seconds.")
+                return
+            if action in ("clear-review", "clear-confirm") and stage == "done":
+                self.confirm_storage_action(handler, fields, session)
+                return
             if action == "connect" and stage in ("gateway", "done"):
                 host, code = gateway_address(fields.get("gateway", "")), fields.get("code", "")
                 if not 0 < len(code) <= 128 or not code.isprintable():

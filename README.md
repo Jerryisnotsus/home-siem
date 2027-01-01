@@ -1,11 +1,13 @@
 # Home SIEM
 
+**Created by [Jerryisnotsus](https://github.com/Jerryisnotsus).**
+
 Home SIEM is a local, read-only dashboard for a home network. The BGW320
 collector reads gateway device, NAT connection, and firewall pages.
 
 ## Windows quick start
 
-Install Python 3.11 or newer. Open PowerShell in the downloaded or cloned
+Use Python 3.11 on Windows, the tested setup. Open PowerShell in the downloaded or cloned
 project folder containing `home_siem.py` and run:
 
 ```powershell
@@ -41,20 +43,57 @@ privately if you want to preserve the local account and source settings.
 | AT&T BGW320 | Local gateway device inventory, protected NAT connection table, and firewall log/status. Enter the LAN IPv4 address and the gateway’s Device Access Code. |
 
 The app uses the existing BGW320 web-page collector. Other gateway models and
-log-export methods have not been verified. If device, NAT or firewall reads
+log-export methods are unsupported. The exact BGW320 firmware build used for
+live testing was not recorded. If device, NAT or firewall reads
 fail, check the address and code. **Connect Gateway** verifies the
 same read-only feeds used for polling and discards those initial reads.
 The local gateway may use HTTP on your LAN. Gateway codes stay in process
 memory and are never saved in the setup file. After signing in, enter the
-code on the Device Access Code screen to access real gateway history. **Setup & Status** shows
+code on the Device Access Code screen to access real gateway history. **Settings** at the bottom of the sidebar shows
 the active source, polling and encryption status, and last successful
 collection time.
 
 If setup is interrupted, reopen the dashboard and sign in to resume. Use
-**Setup & Status** to change sources or enable encryption later. Existing
+**Settings** to change the gateway address or enable encryption later. Existing
 history is reused when you select BGW320 and verify the Device Access Code. Use the original
 project folder or provide its original vault and key with
 `--sealed <VAULT_DB> --usb-key <KEY_FILE>`. No settings are sent to GitHub.
+
+Use **Settings → Gateway → Change Poll Interval** to change dashboard-managed
+polling. It starts at 60 seconds by default. The app remembers updates
+locally, and feed errors still use backoff. Use **Detection Rules** for
+baseline days, spike thresholds, cooldown, and incident thresholds. Port is
+set with `dashboard --port`. History retention is 30 days, and timestamps are
+displayed in local time.
+
+### Database storage and clearing
+
+**Settings → Storage & USB** shows the active database size and how much SQLite can
+reuse. **Clear History** asks what to keep, then requires `CLEAR HISTORY` and
+your SIEM password. Trusted devices, their latest known observations, device
+comments, and configuration are kept. You can also keep the watchlist and
+all device history. Clearing pauses polling and affects only the active
+database. Separate backups, exported CSVs, and capture files stay in place.
+
+### Privacy and development
+
+Use Home SIEM only on networks you own or have authorization to monitor.
+IP addresses, MAC addresses, device names, and firewall events may identify
+people or devices. Review exports before sharing them. Home SIEM was built
+with AI assistance and tested on Windows.
+
+Home SIEM uses the [Home SIEM Public Credit License](LICENSE). Public releases
+and deployments must give prominent creator credit. The pinned
+[AT&T gateway client](https://github.com/JoshDev/att-gateway-api) is installed
+separately. Its package metadata declares MIT.
+
+### Disclaimer
+
+Home SIEM is provided as-is, without warranties. Use it only on networks you
+own or have permission to monitor. You are responsible for your deployment
+and for keeping backups of any data you need. To the extent permitted by
+applicable law, the maintainers disclaim liability for losses arising from
+use of the software, including network disruption and data loss.
 
 ### USB encryption and migration
 
@@ -63,7 +102,7 @@ the drive or an existing folder on it. You can also enter a path such as
 `E:\SIEM`. Setup writes the private key only to that USB. Signing in still requires
 your SIEM password. Connecting the USB unlocks stored history automatically.
 With the drive disconnected, history stays locked. If its drive letter
-changes, use **Setup & Status → Use a Different USB Path → Browse** and select
+changes, use **Settings → Storage & USB → Use a Different USB Path → Browse** and select
 the key to apply it. Anyone who obtains
 both the USB key and the vault database can read the history. Losing the key
 may make the history unrecoverable. Vaults configured with a passphrase in
@@ -337,13 +376,15 @@ UTC day. Incident reviews keep their own notes, severity and verdict.
 **Device History → Trusted Devices** manages MACs exempt from the New Device rule.
 **Firewall** shows
 configuration differences between successful reads. **Audit History** records
-dashboard edits and alert exports in the encrypted vault. CSV exports are
+dashboard edits and alert exports in the encrypted vault. Use the page controls
+to browse older saved actions. CSV exports are
 readable files outside the vault.
 
 ## TP-Link RE550
 
-In the desktop app, open **Device History → TP-Link Clients → Connect RE550**.
-Sign in on the extender's own page and open **Network Map → Clients**. Keep
+In the desktop app, open **Device History → TP-Link Clients**, enter the
+extender's local IPv4 address, and select **Connect RE550**. The address is
+saved in your ignored local settings file. Sign in on the extender's own page and open **Network Map → Clients**. Keep
 that window open on the client list. The collector records changes it sees in
 that list in the encrypted SIEM vault and shows source availability under
 **Source Health**. It uses the displayed client table and depends on that

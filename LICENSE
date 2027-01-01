@@ -1,0 +1,37 @@
+Home SIEM Public Credit License, Version 1.0
+
+Copyright (c) 2026 Jerryisnotsus
+
+1. Permission
+
+You may use, copy, modify, distribute, and sell Home SIEM, and you may use
+the code in other software, without paying a fee. Keep this license and the
+copyright notice with any copy or distribution containing a substantial
+portion of Home SIEM.
+
+2. Prominent public credit
+
+If you publish, publicly deploy, or distribute Home SIEM or software that
+incorporates a substantial portion of it, display this credit:
+
+    Home SIEM was created by Jerryisnotsus.
+
+Place the credit on the main public project or download page. If you provide
+an interactive app, also show it in its main interface or sign-in screen.
+The credit must be visible without opening a menu, expanding a section, or
+reading a license file. Use readable text at least as large as the surrounding
+body or navigation text. Include https://github.com/Jerryisnotsus/home-siem
+where the interface or page supports links. You may credit your own changes
+as well. The credit must not imply that the original creator endorses them.
+Private use does not require displaying this credit.
+
+3. Warranty and liability
+
+Home SIEM is supplied as-is. The authors and copyright holders give no
+warranties about it, including its fitness for any particular purpose,
+merchantability, or noninfringement. To the extent permitted by applicable
+law, they are not liable for claims or losses arising from the software or
+its use, including network disruption and data loss.
+
+This license covers Home SIEM's own code and assets. Dependencies and other
+third-party materials remain subject to their own licenses.

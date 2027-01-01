@@ -1587,7 +1587,14 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                 return
             if connect_re550:
                 try:
-                    extender.open()
+                    from siem_re550 import extender_ipv4
+                    address = extender_ipv4(fields.get("address", ""))
+                    extender.open(address)
+                    if setup is not None and setup.settings.get("re550_address") != address:
+                        setup.save(re550_address=address)
+                except ValueError as error:
+                    self.filter_error(str(error))
+                    return
                 except Exception:
                     self.send_json(503, {"message": "Could not open the local RE550 window."})
                     return
@@ -1775,7 +1782,7 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                 <div class="stingvault-progress" aria-hidden="true"><span></span></div>
             </div>"""
             if setup is not None and setup.settings.get("protected"):
-                snapshot += '<p><a href="/setup">Setup &amp; Status</a></p>'
+                snapshot += '<p><a href="/setup">Settings</a></p>'
             self.render_page("Protected by StingVault", "", "", "", "", snapshot, 30000, sealed_state="locked")
 
         def render_poller(self, error="", active_poller=None, needs_code=False):
@@ -1789,8 +1796,6 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                             '<label for="gateway-code">Device Access Code'
                             '<input id="gateway-code" type="password" name="access_code" maxlength="128" autofocus required></label>'
                             '<button type="submit">Start Polling</button></form>')
-            if setup is not None:
-                contents += '<p><a class="refresh" href="/setup">Setup &amp; Status</a></p>'
             title = "Connect your gateway"
             snapshot = (f'<section class="poller-login" aria-labelledby="poller-title">{BRAND}'
                         f'<h1 id="poller-title">{title}</h1><p class="poller-device">AT&amp;T BGW320</p>'
@@ -1884,7 +1889,8 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                 try:
                     form, snapshot, pull_status = siem_dashboard.read_page(
                         source, page, query_values, csrf_token,
-                        can_connect_re550=(setup.extender() if setup is not None else re550) is not None)
+                        can_connect_re550=(setup.extender() if setup is not None else re550) is not None,
+                        re550_address=setup.settings.get("re550_address", "") if setup is not None else "")
                 except locked_errors:
                     self.render_locked()
                     return
@@ -2050,8 +2056,8 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                         sealed_state="", poll_state=""):
             if setup is None and poller is not None and not poll_state:
                 poll_state = "running"
-            if setup is not None and sealed_state != "locked":
-                nav += '<a href="/setup">Setup &amp; Status</a>'
+            settings_nav = ('<nav class="sidebar-settings" aria-label="Settings"><a href="/setup">Settings</a></nav>'
+                            if setup is not None and sealed_state != "locked" and poll_state in ("", "running") else "")
             body = f"""<!doctype html><html lang="en"><meta charset="utf-8">
                 <meta name="viewport" content="width=device-width, initial-scale=1">
                 <link rel="icon" href="/home-siem.ico">
@@ -2079,6 +2085,9 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                 .layout{{min-height:100vh;display:grid;grid-template-columns:224px minmax(0,1fr)}}
                 aside{{position:sticky;top:0;height:100vh;padding:28px 16px;background:#0b1420;border-right:1px solid var(--line);display:flex;flex-direction:column;overflow-y:auto}}
                 .brand{{display:flex;align-items:center;gap:12px;font-size:18px;font-weight:750;margin:0 8px 34px}}
+                aside>.brand{{margin-bottom:7px}}
+                .creator-credit{{margin:0 8px 19px;color:var(--text);font-size:14px;font-weight:650}}
+                .creator-credit a{{color:inherit;text-decoration:underline;text-underline-offset:3px}}
                 .mark{{width:34px;height:34px;flex:none;display:grid;place-items:center;border:1px solid #307368;
                     border-radius:10px;background:linear-gradient(145deg,#1a4544,#0d232c);color:#70efd4}}
                 .mark i{{position:relative;width:55%;height:61%;background:currentColor;
@@ -2087,6 +2096,9 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                     clip-path:polygon(0 48%,28% 48%,41% 0,62% 78%,74% 48%,100% 48%,100% 66%,82% 66%,57% 100%,42% 43%,37% 66%,0 66%)}}
                 .sidebar-foot{{margin-top:auto;border-top:1px solid var(--line);padding:16px 10px 0;color:var(--muted);font-size:11px;line-height:1.9}}
                 .sidebar-foot strong{{display:block;color:var(--accent);font-size:12px}}
+                .sidebar-settings{{margin-top:auto;padding-top:12px;border-top:1px solid var(--line)}}
+                .sidebar-settings a{{display:block;color:var(--text);font-weight:650}}
+                .sidebar-settings+.sidebar-foot{{margin-top:0;border-top:0;padding-top:7px}}
                 #gateway-pulls{{margin:14px 0;padding:8px;background:var(--surface);border:1px solid var(--line);
                     border-radius:8px;color:var(--muted);font-size:11px;line-height:1.4}}
                 .pull-entry strong{{color:var(--text)}}
@@ -2437,7 +2449,8 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                   nav{{display:flex;flex-wrap:wrap}}.metrics{{grid-template-columns:repeat(2,minmax(0,1fr))}}.source-grid{{grid-template-columns:1fr}}header{{align-items:flex-start;flex-direction:column}}}}
                 </style><div class="layout{' poller-gate' if poll_state and poll_state != 'running' else ''}{' stingvault-locked' if sealed_state == 'locked' else ''}"><aside>
                 {BRAND}
-                <nav aria-label="Dashboard">{nav}</nav>{pull_status}<div class="sidebar-foot"><strong>LOCAL CONSOLE</strong>127.0.0.1:{self.server.server_port}<br>AT&amp;T BGW320</div></aside>
+                <p class="creator-credit">Created by <a href="https://github.com/Jerryisnotsus" target="_blank" rel="noopener noreferrer">Jerryisnotsus</a></p>
+                <nav aria-label="Dashboard">{nav}</nav>{pull_status}{settings_nav}<div class="sidebar-foot"><strong>LOCAL CONSOLE</strong>127.0.0.1:{self.server.server_port}<br>AT&amp;T BGW320</div></aside>
                 <main><header><div><h1>{title}</h1><p class="subtitle">{description}</p></div><div class="header-actions">
                 <span class="refresh-status" id="refresh-status" role="status">Auto-refresh · {refresh_ms // 1000}s</span>
                 <button type="button" id="pause-button" aria-pressed="false">Pause</button><button type="button" id="refresh-button">Refresh</button></div></header>

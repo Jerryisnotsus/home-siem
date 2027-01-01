@@ -3,10 +3,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from siem_history import GatewayReader, HistoryPoller, connection_rows, device_rows, poll_lock
+from siem_history import GatewayReader, HistoryPoller, connection_rows, device_rows, poll_lock, run
 
 
 DEVICES = """<title>Device List</title><table class="table100">
@@ -20,6 +21,30 @@ NAT = """<title>NAT Table</title><table><tr><th>Total sessions in use</th><td>1<
 
 
 class HistoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_interval_change_reschedules_sleep(self):
+        args = SimpleNamespace(interval=60, timeout=1, firewall_timeout=None, baseline_days=3,
+                               spike_factor=3, spike_min=20, once=False)
+        changed = asyncio.Event()
+        reader = AsyncMock()
+        reader.devices.return_value = device_rows(DEVICES)
+        reader.connections.return_value = connection_rows(NAT)
+        snapshots = []
+
+        def update():
+            args.interval = 1
+            changed.set()
+
+        def after_snapshot(reads):
+            snapshots.append(reads)
+            if len(snapshots) == 1:
+                asyncio.get_running_loop().call_later(0.05, update)
+                return True
+            return False
+
+        with sqlite3.connect(":memory:") as db:
+            await asyncio.wait_for(run(db, reader, args, on_snapshot=after_snapshot, interval_changed=changed), timeout=4)
+        self.assertEqual(len(snapshots), 2)
+
     async def test_gap_backoff_recovery_and_retention(self):
         now = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
         reader = AsyncMock()

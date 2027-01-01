@@ -153,7 +153,7 @@ class SealedTests(TestCase):
         self.assertIn("stingvault-locked", locked)
         self.assertNotIn("USB", locked)
         self.assertNotIn("Test laptop", locked)
-        self.assertNotIn("192.168.1.5", locked)
+        self.assertNotRegex(locked, r"(?<![\d.])192\.168\.1\.5(?![\d.])")
         self.assertEqual(json.loads(get("/history-connection-preview?id=1", 423)),
                          {"message": "Saved history is currently unavailable."})
         moved_key.rename(self.key_path)

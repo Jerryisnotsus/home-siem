@@ -501,8 +501,9 @@ def config_history(db):
                  ("Observed","Setting","Previous","Current"),rows,"No changes found in retained configuration reads.")
 
 
-def workspace_view(db, route, query, token, sealed):
-    from siem_dashboard import cells, detail_dialog, display_mac, evidence_facts, local_time, re550_available, table
+def workspace_view(db, route, query, token, sealed, page):
+    from siem_dashboard import cells, detail_dialog, display_mac, evidence_facts, local_time, page_bounds, pager
+    from siem_dashboard import re550_available, table
 
     if route == "history-overview":
         return "", overview(db)
@@ -511,17 +512,19 @@ def workspace_view(db, route, query, token, sealed):
     if route == "history-sources":
         return "", source_health(db)
     if route == "history-audit":
+        audit_filter = "FROM siem_audit WHERE action NOT IN ('Gateway Sign-In Attempted','Gateway Polling Failed')"
+        page, last_page, bounds = page_bounds(db, audit_filter, {}, page)
         rows = db.execute("""SELECT observed_at,
             CASE WHEN action IN ('Gateway Access Verified','Gateway Access Unverified')
                 THEN 'Gateway Sign-In Attempt' ELSE action END,
             CASE action WHEN 'Gateway Access Verified' THEN 'Verified'
                 WHEN 'Gateway Access Unverified' THEN 'Unverified' ELSE details END
-            FROM siem_audit WHERE action NOT IN ('Gateway Sign-In Attempted','Gateway Polling Failed')
-            ORDER BY observed_at DESC,id DESC LIMIT 100""").fetchall()
+            """ + audit_filter + " ORDER BY observed_at DESC,id DESC LIMIT :limit OFFSET :offset", bounds).fetchall()
         export = form(token, "export", "<button>Export Alerts CSV</button>") if sealed else ""
-        return export, table("Activity", "Latest 100 user actions. CSV exports contain readable data.",
-                             ("Time","Action","Details"),
-                             ["<tr>"+cells((local_time(t),a,d))+"</tr>" for t,a,d in rows], "No actions recorded yet.")
+        description = "User actions, newest first." + (" CSV exports contain readable data." if sealed else "")
+        activity = table("Activity", description, ("Time", "Action", "Details"),
+                         ["<tr>" + cells((local_time(t), a, d)) + "</tr>" for t, a, d in rows], "No actions recorded yet.")
+        return export, activity + pager(route, {}, page, last_page)
     if route == "history-rules":
         values = dict(db.execute("SELECT name,value FROM detection_settings"))
         cards = []

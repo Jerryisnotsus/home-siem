@@ -48,7 +48,8 @@ def seed_image(db):
 
 class Vault:
     def __init__(self, path):
-        self.uri = path.resolve().as_uri() + "?mode=rw"
+        self.path = path.resolve()
+        self.uri = self.path.as_uri() + "?mode=rw"
         with self.connect() as db:
             pem, = db.execute("SELECT pem FROM public_key").fetchone()
         self.public = serialization.load_pem_public_key(pem)
@@ -247,6 +248,26 @@ class UnlockedHistory:
                 journal.execute("UPDATE sealed_entries SET wrapped_key=?,payload=? WHERE id=?",
                                 (wrapped, payload, self.last_id))
                 journal.execute("DELETE FROM sealed_entries WHERE id<?", (self.last_id,))
+
+    def clear_history(self, **options):
+        from siem_storage import clear_records, reclaim_space
+
+        with self.lock, self.vault.connect() as journal:
+            self.check_key()
+            journal.execute("PRAGMA secure_delete=ON")
+            with journal:
+                journal.execute("BEGIN IMMEDIATE")
+                self.replay(journal)
+                self.require_current_key()
+                with closing(sqlite3.connect(":memory:")) as retained:
+                    retained.execute("PRAGMA temp_store=MEMORY")
+                    self.db.backup(retained)
+                    clear_records(retained, **options)
+                    self.vault.write(journal, seed_image(retained))
+                journal.execute("DELETE FROM sealed_entries WHERE id<last_insert_rowid()")
+                self.require_current_key()
+            self.close()
+            return reclaim_space(journal)
 
     def monitor(self, stop):
         # Keep the view caught up only while the USB key is present.

@@ -213,6 +213,7 @@ class SetupTests(TestCase):
         self.assertIn('class="poller-login"', page)
         self.assertIn('name="access_code"', page)
         self.assertIn('action="/history-poller"', page)
+        self.assertNotIn('href="/setup"', page)
         _, _, status_page = self.request(port, "/setup", cookie=cookie)
         self.assertIn("Enter Device Access Code", status_page)
         self.assertNotIn("Open Dashboard", status_page)
@@ -229,9 +230,69 @@ class SetupTests(TestCase):
             self.assertEqual(self.request(port, "/history-poller", form, cookie)[0], 303)
             verify.assert_awaited_once_with(self.args.gateway, "test-gateway-code")
         self.assertIn('"running"', self.request(port, "/history-poll-state", cookie=cookie)[2])
+        self.assertEqual(self.submit(setup, port, "poll-interval", cookie, interval="0")[0], 400)
+        self.assertIn("Poll interval set to 30 seconds", self.submit(setup, port, "poll-interval", cookie, interval="30")[2])
+        self.assertEqual(setup.poller.args.interval, 30)
+        self.assertEqual(self.runtime().settings["poll_interval"], 30)
         self.submit(setup, port, "logout", cookie)
         _, second_cookie, _ = self.submit(setup, port, "login", username="admin", password="dashboard-test-password")
         self.assertIn('"waiting"', self.request(port, "/history-poll-state", cookie=second_cookie)[2])
+
+    def test_clear_history_requires_review_phrase_and_password(self):
+        setup = self.runtime()
+        password = "dashboard-test-password"
+        setup.save(stage="done", source="gateway", gateway=self.args.gateway, username="admin",
+                   password=setup.hasher.hash(password))
+        setup.activate()
+        port = self.serve(setup)
+        _, cookie, _ = self.submit(setup, port, "login", username="admin", password=password)
+        self.assertEqual(self.submit(setup, port, "clear-review", cookie)[0], 400)
+        token = cookie.split(";", 1)[0].partition("=")[2]
+        setup.gateway_access.add(token)  # Simulate a session that already verified its gateway code.
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO approved_devices VALUES ('020000000003','2026-01-01T00:00:00+00:00')")
+            db.execute("INSERT INTO siem_audit(observed_at,action,details) VALUES ('2026-01-01T00:00:00+00:00','Test','Test')")
+        _, _, settings = self.request(port, "/setup", cookie=cookie)
+        self.assertIn("<meter", settings)
+        self.assertIn('href="/history-overview" aria-label="Back to dashboard"', settings)
+        self.assertNotIn("Open Dashboard", settings)
+        self.assertRegex(settings.lower(), r"reusable (?:space )?inside the database")
+        self.assertIn("Poll interval set to 30 seconds", self.submit(setup, port, "poll-interval", cookie, interval="30")[2])
+        self.assertEqual(self.runtime().settings["poll_interval"], 30)
+        fields = {"phrase": "CLEAR HISTORY", "password": password}
+        self.assertEqual(self.submit(setup, port, "clear-confirm", cookie, **fields)[0], 400)
+        _, _, review = self.submit(setup, port, "clear-review", cookie, keep_watchlist="yes")
+        self.assertIn("Step 2 of 2", review)
+        fields["confirmation"] = re.search(r'name="confirmation" value="([^"]+)"', review)[1]
+        self.assertEqual(self.submit(setup, port, "clear-confirm", cookie, **dict(fields, phrase="clear"))[0], 400)
+        self.assertEqual(self.submit(setup, port, "clear-confirm", cookie, **dict(fields, password="wrong"))[0], 400)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT action FROM siem_audit").fetchall(), [("Test",)])
+        setup.next_login = 0
+        self.assertIn("History cleared", self.submit(setup, port, "clear-confirm", cookie, **fields)[2])
+        self.assertEqual(self.submit(setup, port, "clear-confirm", cookie, **fields)[0], 400)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT action FROM siem_audit").fetchall(), [("History Cleared",)])
+            self.assertEqual(db.execute("SELECT mac FROM approved_devices").fetchall(), [("020000000003",)])
+
+    def test_audit_paginates_all_saved_user_actions(self):
+        from siem_dashboard import read_page
+        from siem_history import init_history
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            init_history(db)
+            stamp = "2026-01-01T00:00:00+00:00"
+            db.executemany("INSERT INTO siem_audit(observed_at,action,details) VALUES (?,?,?)",
+                           [(stamp, "Test Action", f"entry-{index:03}") for index in range(151)]
+                           + [(stamp, "Gateway Polling Failed", "background-gap")])
+        _, first, _ = read_page(self.db, "history-audit", {}, "")
+        _, second, _ = read_page(self.db, "history-audit", {"page": ["2"]}, "")
+        self.assertIn("entry-150", first)
+        self.assertNotIn("entry-000", first)
+        self.assertIn("page=2#result-pages", first)
+        self.assertIn("entry-000", second)
+        self.assertNotIn("entry-150", second)
+        self.assertNotIn("background-gap", first + second)
 
     def test_legacy_vault_still_opens_after_account_setup(self):
         vault, key = self.root / "old.db", self.root / "old.pem"

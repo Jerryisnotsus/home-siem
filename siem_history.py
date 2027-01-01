@@ -329,13 +329,14 @@ def save_snapshot(db, started, reads, detection_options, cutoff, trusted_policy=
         db.execute("DELETE FROM firewall_events WHERE event_at < ?", (cutoff,))
 
 
-async def run(db, reader, args, sealed=None, on_snapshot=None):
+async def run(db, reader, args, sealed=None, on_snapshot=None, interval_changed=None):
     try:
         poller = HistoryPoller(db, reader, args.interval, args.timeout,
                                baseline_days=args.baseline_days, spike_factor=args.spike_factor,
                                spike_min=args.spike_min, firewall_timeout=args.firewall_timeout, sealed=sealed)
         while True:
             started = monotonic()
+            poller.interval = args.interval
             reads = await poller.cycle()
             for feed, (stamp, rows, reason) in reads.items():
                 if sealed is None:
@@ -344,9 +345,21 @@ async def run(db, reader, args, sealed=None, on_snapshot=None):
                 return
             if args.once:
                 return
-            elapsed = monotonic() - started
-            # If a cycle overruns, wait until the next scheduled slot.
-            await asyncio.sleep(args.interval - elapsed % args.interval)
+            if interval_changed is None:
+                elapsed = monotonic() - started
+                # If a cycle overruns, wait until the next scheduled slot.
+                await asyncio.sleep(args.interval - elapsed % args.interval)
+            else:
+                interval_changed.clear()
+                interval = args.interval
+                delay = interval - (monotonic() - started) % interval
+                while True:
+                    try:
+                        await asyncio.wait_for(interval_changed.wait(), delay)
+                    except TimeoutError:
+                        break
+                    interval_changed.clear()
+                    delay = max(0, started + args.interval - monotonic())
     finally:
         await reader.close()
 
@@ -361,7 +374,7 @@ class DashboardPoller:
             raise ValueError("A history database is required.")
         self.lock = threading.Lock()
         self.stop = threading.Event()
-        self.worker = self.loop = self.task = None
+        self.worker = self.loop = self.task = self.interval_changed = None
         self.status = ("waiting", "")
 
     def start(self, code):
@@ -391,7 +404,7 @@ class DashboardPoller:
             if result[0] == "error" and self.status[0] != "running":
                 self.audit("Gateway Sign-In Attempt", "Unverified")
             with self.lock:
-                self.loop = self.task = None
+                self.loop = self.task = self.interval_changed = None
                 self.status = result
                 self.worker = None
 
@@ -409,15 +422,17 @@ class DashboardPoller:
     async def collect(self, code):
         with self.lock:
             self.loop, self.task = asyncio.get_running_loop(), asyncio.current_task()
+            self.interval_changed = asyncio.Event()
         if self.stop.is_set():
             return
         reader = GatewayReader(self.args.gateway, code)
         try:
             if self.vault is None:
                 with closing(sqlite3.connect(self.db_path, timeout=10)) as db:
-                    await run(db, reader, self.args, on_snapshot=self.first_snapshot)
+                    await run(db, reader, self.args, on_snapshot=self.first_snapshot, interval_changed=self.interval_changed)
             else:
-                await run(None, reader, self.args, sealed=self.vault, on_snapshot=self.first_snapshot)
+                await run(None, reader, self.args, sealed=self.vault, on_snapshot=self.first_snapshot,
+                          interval_changed=self.interval_changed)
         finally:
             reader.code = None
 
@@ -430,6 +445,15 @@ class DashboardPoller:
             self.audit("Gateway Sign-In Attempt", "Verified")
             self.status = ("running", "")
             return True
+
+    def set_interval(self, seconds):
+        with self.lock:
+            self.args.interval = seconds
+            if self.loop is not None and self.interval_changed is not None:
+                try:
+                    self.loop.call_soon_threadsafe(self.interval_changed.set)
+                except RuntimeError:
+                    pass
 
     def close(self):
         self.stop.set()
