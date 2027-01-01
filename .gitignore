@@ -3,9 +3,12 @@
 *.db.*
 *.sqlite
 *.sqlite-*
+*.sqlite.*
 *.sqlite3
 *.sqlite3-*
+*.sqlite3.*
 *.log
+*.log.*
 logs/
 .env
 .env.*
@@ -15,7 +18,10 @@ secrets.*
 *.pem.*
 *.key
 *.key.*
+*.p12
+*.pfx
 *.csv
+*.cap
 *.pcap
 *.pcapng
 captures/
@@ -28,4 +34,6 @@ siem-setup.lock
 *.db.building*
 *.lnk
 Archive/
+Backups/
 Development/
+ip2asn-combined.tsv.gz

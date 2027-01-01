@@ -1483,7 +1483,7 @@ def gateway_access_panel(controller, token):
         <div class="actions"><span class="state {css}">{html.escape(status)}</span></div>{form}</section>"""
 
 
-def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, sealed=None, poller=None, re550=None,
+def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=False, sealed=None, poller=None, re550=None,
                      setup=None):
     locked_errors = ()
     if sealed is not None or setup is not None:
@@ -1499,6 +1499,12 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
 
     class Handler(BaseHTTPRequestHandler):
         disable_nagle_algorithm = True
+
+        def write_body(self, body):
+            # Large individual writes can stall reads on Windows loopback.
+            data = memoryview(body)
+            for offset in range(0, len(data), 16 * 1024):
+                self.wfile.write(data[offset:offset + 16 * 1024])
 
         def log_message(self, format, *args):
             if sealed is None and setup is None:
@@ -1669,7 +1675,7 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                         self.send_header("Cache-Control", "no-store")
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
-                        self.wfile.write(body)
+                        self.write_body(body)
                         return
                     message = {"create-incident": "Incident created.", "edit-incident": "Incident updated.",
                                "delete-incident": "Incident deleted.",
@@ -1760,10 +1766,11 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
             body = json.dumps(data).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(body)
+            self.write_body(body)
 
         def filter_error(self, message):
             if self.headers.get("Accept") == "application/json":
@@ -1781,21 +1788,22 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                 <p class="stingvault-status" role="status">Saved history is currently unavailable.</p>
                 <div class="stingvault-progress" aria-hidden="true"><span></span></div>
             </div>"""
-            if setup is not None and setup.settings.get("protected"):
-                snapshot += '<p><a href="/setup">Settings</a></p>'
             self.render_page("Protected by StingVault", "", "", "", "", snapshot, 30000, sealed_state="locked")
 
         def render_poller(self, error="", active_poller=None, needs_code=False):
+            from siem_setup import gateway_code_help
+
             state, message = ("waiting", "") if needs_code else (active_poller or poller).status
             if state == "starting":
                 contents = f'<p class="poller-progress" role="status">{html.escape(message)}</p>'
             else:
                 notice = siem_dashboard.action_toast(error or message)
+                address = setup.settings.get("gateway", setup.args.gateway) if setup is not None else gateway
                 contents = (f'{notice}<form class="poller-login-form" method="post" action="/history-poller" autocomplete="off">'
                             f'<input type="hidden" name="token" value="{csrf_token}">'
                             '<label for="gateway-code">Device Access Code'
                             '<input id="gateway-code" type="password" name="access_code" maxlength="128" autofocus required></label>'
-                            '<button type="submit">Start Polling</button></form>')
+                            '<button type="submit">Start Polling</button></form>' + gateway_code_help(address))
             title = "Connect your gateway"
             snapshot = (f'<section class="poller-login" aria-labelledby="poller-title">{BRAND}'
                         f'<h1 id="poller-title">{title}</h1><p class="poller-device">AT&amp;T BGW320</p>'
@@ -1823,7 +1831,7 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                 if url.path == "/stingvault.png":
                     self.send_header("Cache-Control", "private, max-age=3600")
                 self.end_headers()
-                self.wfile.write(body)
+                self.write_body(body)
                 return
             if setup is not None and setup.get(self, url.path):
                 return
@@ -1890,7 +1898,8 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                     form, snapshot, pull_status = siem_dashboard.read_page(
                         source, page, query_values, csrf_token,
                         can_connect_re550=(setup.extender() if setup is not None else re550) is not None,
-                        re550_address=setup.settings.get("re550_address", "") if setup is not None else "")
+                        re550_address=setup.settings.get("re550_address", "") if setup is not None else "",
+                        audit_limit=setup.audit_limit if setup is not None else siem_dashboard.DEFAULT_AUDIT_LIMIT)
                 except locked_errors:
                     self.render_locked()
                     return
@@ -2058,12 +2067,13 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                 poll_state = "running"
             settings_nav = ('<nav class="sidebar-settings" aria-label="Settings"><a href="/setup">Settings</a></nav>'
                             if setup is not None and sealed_state != "locked" and poll_state in ("", "running") else "")
+            nonce = secrets.token_urlsafe(24)
             body = f"""<!doctype html><html lang="en"><meta charset="utf-8">
                 <meta name="viewport" content="width=device-width, initial-scale=1">
                 <link rel="icon" href="/home-siem.ico">
                 {'<link rel="preload" href="/stingvault.png" as="image">' if sealed_state else ''}
                 <title>{title} · Home SIEM</title>
-                <script>
+                <script nonce="{nonce}">
                 let vaultArrival;
                 if ({json.dumps(sealed_state)} === 'unlocked') {{
                     try {{
@@ -2286,9 +2296,9 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                 .tool-disclosure[open] > .tool-form{{display:flex}}
                 .tool-form input,.tool-form select{{max-width:100%}}
                 .tool-form button,.tool-form .refresh{{font-size:12px}}
-                .poller-gate{{display:grid;grid-template-columns:minmax(0,1fr);place-items:center;
-                    min-height:100vh;min-height:100dvh;padding:clamp(16px,4vw,48px);
-                    background:radial-gradient(ellipse at 50% 14%,#142b38,transparent 62%),#080e17}}
+                .poller-gate{{display:grid;grid-template-columns:minmax(0,1fr);place-items:safe center center;
+                    min-height:100vh;min-height:100dvh;padding:clamp(14px,3vw,28px);
+                    background:radial-gradient(ellipse at 50% 20%,#142b38,transparent 64%),#080e17}}
                 .poller-gate aside,.poller-gate main>header,.poller-gate #page-tools{{display:none}}
                 .stingvault-locked{{position:relative;display:grid;grid-template-columns:minmax(0,1fr);place-items:center;
                     min-height:100dvh;padding:32px 20px;color:#ffe9ef}}
@@ -2337,20 +2347,23 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                 .stingvault-screen.is-opening .stingvault-progress span{{animation:stingvault-progress 920ms ease-out both}}
                 @keyframes stingvault-release{{0%,62%{{transform:none}}100%{{transform:translateY(-9px) rotate(-18deg)}}}}
                 @keyframes stingvault-progress{{from{{transform:scaleX(0)}}to{{transform:scaleX(1)}}}}
-                .poller-gate main{{max-width:456px;margin:0;padding:0}}
-                .poller-login{{margin:0;padding:clamp(22px,6vw,36px);border-radius:20px;border-color:#2a4252;
-                    background:linear-gradient(165deg,#152431,#101a27 66%);box-shadow:0 24px 70px #04081090}}
-                .poller-login .brand{{margin:0 0 28px;gap:12px;font-size:16px;letter-spacing:.01em}}
+                .poller-gate main{{max-width:440px;margin:0;padding:0}}
+                .poller-login{{margin:0;padding:clamp(16px,4vw,24px);border-radius:15px;border-color:#30445c;
+                    background:#101b29;box-shadow:0 22px 54px #0007}}
+                .poller-login .brand{{margin:0 0 12px;padding-bottom:12px;border-bottom:1px solid #27394b;
+                    gap:10px;font-size:16px;letter-spacing:.01em}}
                 .poller-login .mark{{width:42px;height:42px;border-radius:12px}}
-                .poller-login h1{{font-size:clamp(25px,5.5vw,32px);line-height:1.15;letter-spacing:-.035em}}
-                .poller-device{{margin:6px 0 26px;color:#a8bacb}}
-                .poller-login-form{{display:grid;gap:14px;align-items:stretch;margin:0}}
-                .poller-login-form label{{display:grid;gap:7px;font-weight:600}}
+                .poller-login h1{{font-size:clamp(22px,5.5vw,26px);line-height:1.2;letter-spacing:-.035em}}
+                .poller-device{{margin:4px 0 14px;color:#a8bacb}}
+                .poller-login-form{{display:grid;gap:10px;align-items:stretch;margin:0}}
+                .poller-login-form label{{display:grid;gap:5px;font-weight:600}}
                 .poller-login-form input[type=password],.poller-login-form button{{display:block;width:100%;
-                    min-width:0;height:46px;margin:0;border-radius:9px;font-size:14px}}
+                    min-width:0;height:42px;margin:0;border-radius:7px;font-size:14px}}
                 .poller-login-form input[type=password]{{padding:0 13px;background:#0b1522;border-color:#39536b}}
                 .poller-login-form button{{background:#72e5cc;border-color:#72e5cc;color:#092422}}
-                .poller-local{{display:flex;justify-content:space-between;gap:12px;margin-top:24px;padding-top:17px;
+                .poller-login .gateway-code-help{{margin-top:12px;color:#a8bacb}}
+                .poller-login .gateway-code-help p{{margin:7px 0 0}}
+                .poller-local{{display:flex;justify-content:space-between;gap:8px;margin-top:14px;padding-top:10px;
                     border-top:1px solid #2b3b4c;color:#9fb2c5;font-size:12px}}
                 .poller-local span{{font-family:Consolas,monospace}}
                 .poller-progress{{margin:0;padding:14px 16px;border-radius:9px;border:1px solid #39536b;color:#d5e6f3}}
@@ -2456,7 +2469,7 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
                 <button type="button" id="pause-button" aria-pressed="false">Pause</button><button type="button" id="refresh-button">Refresh</button></div></header>
                 <div id="page-tools">{ip_filter}{controls}</div><div id="snapshot">{snapshot}</div></main></div>
                 <div id="request-busy" class="request-busy" role="status" hidden></div>
-                <script>
+                <script nonce="{nonce}">
                 let refreshing = false, paused = false, actionPending = false, actionVersion = 0;
                 const requestBusy = document.getElementById('request-busy');
                 let lockedButtons = null;
@@ -3083,10 +3096,14 @@ def dashboard_server(port=8765, gateway="192.168.1.254", dashboard_admin=True, s
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "same-origin")
+            self.send_header("Content-Security-Policy",
+                             f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
+                             "img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            self.write_body(body)
 
     class LocalDashboardServer(HTTPServer):
         allow_reuse_address = os.name != "nt"
@@ -3326,6 +3343,7 @@ def main():
     window.add_argument("--desktop", action="store_true", help="Open the dashboard in a Windows WebView2 window")
     dashboard_parser.add_argument("--gateway", default="192.168.1.254")
     dashboard_parser.add_argument("--interval", type=int, default=60)
+    commands.add_parser("reset-password", help="Reset the local SIEM account password from this PC")
     commands.add_parser("interfaces", help="List TShark capture interfaces")
     capture_parser = commands.add_parser("capture", help="Continuously capture and import packets until stopped")
     capture_parser.add_argument("interface")
@@ -3345,6 +3363,25 @@ def main():
     import_parser = commands.add_parser("import", help="Import an existing Wireshark capture")
     import_parser.add_argument("file", type=Path)
     args = parser.parse_args(sys.argv[1:] or ["dashboard", "--open"])
+
+    if args.command == "reset-password":
+        from siem_history import PollLockUnavailable
+        from siem_setup import reset_local_password
+
+        if not sys.stdin.isatty():
+            parser.error("Run reset-password in an interactive PowerShell or terminal window.")
+        try:
+            reset_local_password(ROOT, input, getpass)
+        except PollLockUnavailable:
+            parser.exit(2, "Close Home SIEM completely before resetting your password.\n")
+        except ValueError as error:
+            parser.exit(2, f"{error}\n")
+        except OSError:
+            parser.exit(2, "Could not update the local account. Check write access to the Home SIEM folder.\n")
+        except EOFError:
+            parser.exit(2, "Password reset cancelled. Run the command again to retry.\n")
+        print("Local password reset. Open Home SIEM and sign in with the new password.")
+        return
 
     # Keep the legacy code and views available for review. Gateway-only Step 1
     # has one polling entry point and leaves collection/management tools inactive.

@@ -9,13 +9,13 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlencode
 
 import home_siem
 from siem_history import PollLockUnavailable, init_history
 from siem_sealed import LockedError, initialize
-from siem_setup import LocalSetup, gateway_address, test_gateway as read_gateway
+from siem_setup import LocalSetup, gateway_address, reset_local_password, test_gateway as read_gateway
 
 
 class SetupTests(TestCase):
@@ -68,6 +68,7 @@ class SetupTests(TestCase):
         self.assertEqual(setup.settings["stage"], "gateway")
         _, _, gateway_form = self.request(port, "/setup", cookie=cookie)
         self.assertIn("192.168.1.254 is the usual AT&amp;T default", gateway_form)
+        self.assertIn('href="http://192.168.1.254"', gateway_form)
         self.assertIn('placeholder="e.g. 192.168.1.254"', gateway_form)
         self.assertNotIn('class="field-hint"', gateway_form)
         self.assertEqual(gateway_form.count("<button>Connect Gateway</button>"), 1)
@@ -202,6 +203,7 @@ class SetupTests(TestCase):
 
     def test_sign_in_routes_to_original_gateway_prompt(self):
         self.args.view_only = False
+        self.args.gateway = "192.168.2.254"
         setup = self.runtime()
         setup.save(stage="done", source="gateway", gateway=self.args.gateway, username="admin",
                    password=setup.hasher.hash("dashboard-test-password"))
@@ -214,6 +216,8 @@ class SetupTests(TestCase):
         self.assertIn('name="access_code"', page)
         self.assertIn('action="/history-poller"', page)
         self.assertNotIn('href="/setup"', page)
+        self.assertIn("Where is the Device Access Code?", page)
+        self.assertIn('href="http://192.168.2.254"', page)
         _, _, status_page = self.request(port, "/setup", cookie=cookie)
         self.assertIn("Enter Device Access Code", status_page)
         self.assertNotIn("Open Dashboard", status_page)
@@ -267,7 +271,8 @@ class SetupTests(TestCase):
         self.assertEqual(self.submit(setup, port, "clear-confirm", cookie, **dict(fields, phrase="clear"))[0], 400)
         self.assertEqual(self.submit(setup, port, "clear-confirm", cookie, **dict(fields, password="wrong"))[0], 400)
         with closing(sqlite3.connect(self.db)) as db:
-            self.assertEqual(db.execute("SELECT action FROM siem_audit").fetchall(), [("Test",)])
+            self.assertEqual(db.execute("SELECT action FROM siem_audit ORDER BY id").fetchall(),
+                             [("Dashboard Sign-In",), ("Test",)])
         setup.next_login = 0
         self.assertIn("History cleared", self.submit(setup, port, "clear-confirm", cookie, **fields)[2])
         self.assertEqual(self.submit(setup, port, "clear-confirm", cookie, **fields)[0], 400)
@@ -293,6 +298,54 @@ class SetupTests(TestCase):
         self.assertIn("entry-000", second)
         self.assertNotIn("entry-150", second)
         self.assertNotIn("background-gap", first + second)
+        _, capped, _ = read_page(self.db, "history-audit", {"page": ["2"]}, "", audit_limit=101)
+        self.assertIn("entry-050", capped)
+        self.assertNotIn("entry-049", capped)
+
+    def test_sign_in_audit_and_settings_limit(self):
+        setup = self.runtime()
+        username, password = "admin", "dashboard-test-password"
+        setup.save(stage="done", source="gateway", gateway=self.args.gateway, username=username,
+                   password=setup.hasher.hash(password))
+        setup.activate()
+        port = self.serve(setup)
+        self.assertIn("Forgot your password?", self.request(port, "/setup")[2])
+        self.assertEqual(self.submit(setup, port, "login", username="test-unknown", password="do-not-log")[0], 400)
+        setup.next_login = 0
+        status, cookie, _ = self.submit(setup, port, "login", username=username, password=password)
+        self.assertEqual(status, 303)
+        setup.gateway_access.add(cookie.split(";", 1)[0].partition("=")[2])
+        self.assertEqual(self.submit(setup, port, "audit-limit", cookie, limit="0")[0], 400)
+        self.assertEqual(self.submit(setup, port, "audit-limit", cookie, limit="1")[0], 200)
+        self.assertEqual(self.runtime().audit_limit, 1)
+        _, _, history = self.request(port, "/history-audit", cookie=cookie)
+        self.assertIn("Succeeded", history)
+        self.assertNotIn(">Failed<", history)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT action,details FROM siem_audit ORDER BY id").fetchall(),
+                             [("Dashboard Sign-In", "Failed"), ("Dashboard Sign-In", "Succeeded")])
+
+    def test_local_password_reset_preserves_configuration_and_records(self):
+        setup = self.runtime()
+        setup.save(stage="gateway", username="admin", password=setup.hasher.hash("original-test-password"),
+                   audit_limit=2000, gateway=self.args.gateway)
+        before = dict(setup.settings)
+        self.db.write_bytes(b"database fixture")
+        password_prompt = Mock()
+        with self.assertRaisesRegex(ValueError, "Username did not match"):
+            reset_local_password(self.root, lambda _: "Admin", password_prompt)
+        password_prompt.assert_not_called()
+        self.assertEqual(self.runtime().settings, before)
+        answers = iter(("new-test-password", "different-password"))
+        with self.assertRaisesRegex(ValueError, "Passwords did not match"):
+            reset_local_password(self.root, lambda _: "admin", lambda _: next(answers))
+        self.assertEqual(self.runtime().settings, before)
+        reset_local_password(self.root, lambda _: "admin", lambda _: "new-test-password")
+        settings = self.runtime().settings
+        self.assertTrue(setup.hasher.verify(settings.pop("password"), "new-test-password"))
+        self.assertNotEqual(self.runtime().settings["password"], before.pop("password"))
+        self.assertEqual(settings, before)
+        self.assertEqual(self.db.read_bytes(), b"database fixture")
 
     def test_legacy_vault_still_opens_after_account_setup(self):
         vault, key = self.root / "old.db", self.root / "old.pem"
@@ -302,3 +355,26 @@ class SetupTests(TestCase):
         setup.activate()
         with setup.history.read_db() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM history_devices").fetchone()[0], 0)
+
+    def test_locked_vault_keeps_sign_in_audit_and_hides_settings(self):
+        vault, key = self.root / "sealed.db", self.root / "key.pem"
+        initialize(vault, key)
+        setup = self.runtime(vault, key)
+        password = "dashboard-test-password"
+        setup.save(stage="done", source="gateway", username="admin", password=setup.hasher.hash(password),
+                   protected={"vault": str(vault), "key": str(key), "key_only": True})
+        setup.activate()
+        detached = key.rename(self.root / "detached.pem")
+        port = self.serve(setup)
+        status, cookie, _ = self.submit(setup, port, "login", username="admin", password=password)
+        self.assertEqual(status, 303)
+        setup.gateway_access.add(cookie.split(";", 1)[0].partition("=")[2])
+        _, _, locked = self.request(port, "/history-devices", cookie=cookie)
+        self.assertIn("History locked", locked)
+        self.assertNotIn('href="/setup"', locked)
+        self.assertFalse(self.db.exists())
+        self.assertNotIn(b"Dashboard Sign-In", vault.read_bytes())
+        detached.rename(key)
+        with setup.history.read_db() as db:
+            self.assertEqual(db.execute("SELECT action,details FROM siem_audit").fetchall(),
+                             [("Dashboard Sign-In", "Succeeded")])

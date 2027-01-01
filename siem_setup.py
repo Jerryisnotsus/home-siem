@@ -2,11 +2,13 @@
 
 import asyncio
 from contextlib import closing
+from datetime import datetime, timezone
 from hmac import compare_digest
 from html import escape
 from http.cookies import CookieError, SimpleCookie
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -25,11 +27,45 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from siem_history import DashboardPoller, GatewayReader, PollLockUnavailable, init_history, poll_lock
 from siem_sealed import LockedError, UnlockedHistory, Vault, create_vault, seed_image
 from siem_storage import clear_plain_database, storage_usage
+from siem_workbench import DEFAULT_AUDIT_LIMIT, MAX_AUDIT_LIMIT, audit
 
 
 COOKIE = "home_siem_session"
 SESSION_SECONDS = 8 * 3600
 PRIVATE_NETWORKS = tuple(ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
+def load_settings(path):
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(settings, dict) or settings.get("stage") not in ("gateway", "encryption", "done"):
+        raise ValueError("Local SIEM setup configuration is unreadable.")
+    return settings
+
+
+def save_settings(path, settings):
+    temporary = path.with_suffix(".json.tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(settings, stream, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+
+
+def reset_local_password(root, prompt_username, prompt_password):
+    with poll_lock(root / "siem-setup.lock"):
+        path = root / "siem-local.json"
+        if not path.is_file():
+            raise ValueError("No local account exists. Open Home SIEM to create one.")
+        settings = load_settings(path)
+        username = prompt_username("Home SIEM username (case sensitive): ")
+        if username != settings["username"]:
+            raise ValueError("Username did not match. Enter the username you created during setup.")
+        password = prompt_password("New local password (12–256 characters): ")
+        if not 12 <= len(password) <= 256:
+            raise ValueError("Use a password of 12–256 characters.")
+        if password != prompt_password("Confirm new local password: "):
+            raise ValueError("Passwords did not match.")
+        save_settings(path, {**settings, "password": PasswordHasher().hash(password)})
 
 
 def gateway_address(value):
@@ -40,6 +76,24 @@ def gateway_address(value):
     if not any(address in network for network in PRIVATE_NETWORKS):
         raise ValueError("Enter a private LAN address for the gateway.")
     return str(address)
+
+
+def gateway_code_help(address, *, address_field=False):
+    try:
+        url = f"http://{gateway_address(address)}"
+    except ValueError:
+        location = "open your BGW320’s local address in a browser"
+    else:
+        location = f'<a href="{url}" target="_blank" rel="noopener noreferrer">{url}</a>'
+        location = f"open {location}"
+        if address_field:
+            location += " or the address you entered above"
+    return (
+        '<details class="gateway-code-help"><summary>Where is the Device Access Code?</summary>'
+        '<p>Check the label on the back of your BGW320 for the default code. If you changed it, use your current code.</p>'
+        f'<p>While connected to your home network, {location}. Look for <strong>Device → Access Code</strong> '
+        'in the AT&amp;T gateway menu. Some firmware versions may show a different menu.</p></details>'
+    )
 
 
 async def test_gateway(host, code):
@@ -171,12 +225,7 @@ class LocalSetup:
         self.failures = 0
         self.history = self.poller = self.worker = self.stop = None
         self.re550_factory = self.re550 = None
-        if self.config.exists():
-            self.settings = json.loads(self.config.read_text(encoding="utf-8"))
-            if not isinstance(self.settings, dict) or self.settings.get("stage") not in ("gateway", "encryption", "done"):
-                raise ValueError("Local SIEM setup configuration is unreadable.")
-        else:
-            self.settings = {}
+        self.settings = load_settings(self.config) if self.config.exists() else {}
         if self.settings.get("source") == "demo":
             self.save(source="gateway", gateway=self.settings.get("gateway", self.args.gateway))
         if self.settings.get("stage") == "done" and not self.settings.get("pending"):
@@ -184,13 +233,36 @@ class LocalSetup:
 
     def save(self, **changes):
         settings = {**self.settings, **changes}
-        temporary = self.config.with_suffix(".json.tmp")
-        with temporary.open("w", encoding="utf-8") as stream:
-            json.dump(settings, stream, indent=2)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(self.config)
+        save_settings(self.config, settings)
         self.settings = settings
+
+    @property
+    def audit_limit(self):
+        limit = self.settings.get("audit_limit")
+        return limit if type(limit) is int and 1 <= limit <= MAX_AUDIT_LIMIT else DEFAULT_AUDIT_LIMIT
+
+    def audit_sign_in(self, result):
+        try:
+            pending = self.settings.get("pending")
+            protected = self.settings.get("protected")
+            pending_path = Path(pending["vault"]) if pending else None
+            if pending_path and pending_path.is_file():
+                vault = Vault(pending_path)
+            elif self.history:
+                vault = self.history.vault
+            elif protected or self.vault_path:
+                vault = Vault(Path(protected["vault"]) if protected else self.vault_path)
+            else:
+                vault = None
+            if vault is not None:
+                vault.append_audit("Dashboard Sign-In", result)
+            else:
+                with closing(sqlite3.connect(self.database, timeout=2)) as db, db:
+                    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='siem_audit'").fetchone():
+                        init_history(db)
+                    audit(db, datetime.now(timezone.utc).isoformat(), "Dashboard Sign-In", result)
+        except (OSError, ValueError, sqlite3.Error):
+            logging.warning("Could not save a dashboard sign-in audit entry.")
 
     def close(self):
         self.close_re550()
@@ -379,6 +451,11 @@ class LocalSetup:
                                                  'maxlength="40" autocomplete="username" required')
                              + password_field("password", "Password").replace('autocomplete="off"', 'autocomplete="current-password"'),
                              "Sign In")
+            form += ('<details><summary>Forgot your password?</summary>'
+                     '<p>Close Home SIEM. On this PC, open PowerShell in the folder containing '
+                     '<code>home_siem.py</code> and run <code>python home_siem.py reset-password</code>. '
+                     'If you set up a virtual environment, use <code>.\\.venv\\Scripts\\python.exe</code> in place of '
+                     '<code>python</code>.</p><p>Enter the exact username you created during setup, then choose a new password.</p></details>')
         elif stage == "gateway":
             step, title = "Step 2 of 3", "Connect a Data Source"
             form = self.gateway_form()
@@ -408,23 +485,24 @@ class LocalSetup:
         <title>{title} · Home SIEM</title><style>
         :root{{color-scheme:dark;font:14px/1.45 "Segoe UI",system-ui,sans-serif;background:#080e17;color:#e8f0fa}}
         *{{box-sizing:border-box}}
-        body{{margin:0}}
-        main{{width:min(450px,calc(100% - 28px));margin:clamp(18px,8vh,70px) auto;padding:24px;
+        body{{margin:0;min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;
+            padding:clamp(14px,3vw,28px);background:radial-gradient(ellipse at 50% 20%,#142b38,transparent 64%)}}
+        main{{width:min(100%,440px);margin:auto;padding:clamp(16px,4vw,24px);
             background:#101b29;border:1px solid #30445c;border-radius:15px}}
-        .setup-signin{{position:relative;width:min(900px,calc(100% - 36px));min-height:430px;padding:0;
-            overflow:hidden;display:grid;grid-template-columns:minmax(300px,1fr) 1.12fr;
-            align-items:center;box-shadow:0 22px 54px #0007}}
-        .setup-signin .setup-content{{position:relative;z-index:1;padding:clamp(24px,4vw,46px);max-width:480px}}
+        .setup-signin{{position:relative;width:min(100%,780px);padding:0;
+            overflow:hidden;display:grid;grid-template-columns:52% 48%;
+            box-shadow:0 22px 54px #0007}}
+        .setup-signin .setup-content{{position:relative;z-index:1;min-width:0;padding:clamp(22px,4vw,32px)}}
         .setup-signin h1{{font-size:clamp(23px,3vw,30px);letter-spacing:-.035em}}
-        .signin-credit{{font-size:.95rem;margin:24px 0 0;color:#a9bdce}}
+        .signin-credit{{font-size:.95rem;margin:16px 0 0;color:#a9bdce}}
         .signin-credit a{{color:#e8f0fa;font-weight:700;text-underline-offset:3px}}
-        .signin-visual{{position:absolute;inset:0 0 0 46%;clip-path:polygon(19% 0,100% 0,100% 100%,0 100%);
+        .signin-visual{{position:absolute;inset:0 0 0 50%;clip-path:polygon(19% 0,100% 0,100% 100%,0 100%);
             display:grid;place-items:center;overflow:hidden;background:
             radial-gradient(ellipse at 62% 44%,#1b756c88,transparent 65%),linear-gradient(145deg,#102b3b,#07131d 80%)}}
         .signin-visual::before{{content:"";position:absolute;inset:0;background:
             linear-gradient(#75dfd018 1px,transparent 1px),linear-gradient(90deg,#75dfd018 1px,transparent 1px);
             background-size:29px 29px;transform:skewX(-10deg) scale(1.12)}}
-        .signin-radar{{position:relative;width:clamp(165px,25vw,260px);aspect-ratio:1;margin-left:12%;
+        .signin-radar{{position:relative;width:clamp(150px,58%,215px);aspect-ratio:1;margin-left:12%;
             display:grid;place-items:center;border-radius:50%;border:1px solid #79dec45f;
             background:radial-gradient(circle,#204f5355,#07131d8c 73%);box-shadow:0 0 55px #52d2ad32}}
         .signin-radar::before{{content:"";position:absolute;inset:0;border-radius:50%;opacity:.65;
@@ -443,36 +521,38 @@ class LocalSetup:
         @keyframes signin-pulse{{50%{{transform:scale(1.08);opacity:.35}}}}
         @keyframes signin-pips{{0%,100%{{transform:scaleY(.3)}}50%{{transform:scaleY(1)}}}}
         @media(max-width:650px){{
-            .setup-signin{{width:min(440px,calc(100% - 28px));display:block;min-height:0}}
+            .setup-signin{{width:min(100%,440px);display:block}}
             .signin-visual{{display:none}}
         }}
         @media(prefers-reduced-motion:reduce){{
             .signin-radar::before,.signin-radar>i,.signin-pips i{{animation:none}}
         }}
-        .setup-heading{{display:flex;align-items:center;gap:13px;padding-bottom:15px;margin-bottom:15px;border-bottom:1px solid #27394b}}
+        .setup-heading{{display:flex;align-items:center;gap:10px;padding-bottom:12px;margin-bottom:12px;border-bottom:1px solid #27394b}}
+        .setup-heading>div{{min-width:0}}
         .setup-logo{{width:42px;height:42px;flex:none;object-fit:contain;background:#102d33;border:1px solid #35575b;border-radius:12px;padding:7px}}
         .setup-description{{margin:4px 0 0}}
-        .setup-signin form{{gap:15px}}
+        .setup-signin form{{gap:12px}}
         .setup-signin .setup-actions button{{width:100%;min-height:42px}}
-        .setup-settings{{width:min(800px,calc(100% - 28px));margin:clamp(18px,5vh,44px) auto;background:none;border:0;padding:0}}
-        .setup-settings .setup-heading{{margin-bottom:17px}}
+        .setup-settings{{width:min(100%,752px);padding:clamp(12px,3vw,18px);background:#0c1622}}
         .settings-back{{display:grid;place-items:center;flex:none;width:40px;height:40px;
             border:1px solid #35575b;border-radius:10px;background:#102d33;
             font-size:1.35rem;text-decoration:none}}
         .settings-back:hover{{background:#194447}}
-        .settings-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}}
-        .settings-card{{min-width:0;margin:0;padding:16px;background:#101b29;border:1px solid #30445c;border-radius:12px}}
+        .settings-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:start}}
+        .settings-card{{min-width:0;margin:0;padding:13px;background:#101b29;border:1px solid #30445c;border-radius:12px}}
         .settings-card h2{{font-size:1rem;margin:0 0 9px}}
         .settings-summary,.settings-account{{grid-column:1 / -1}}
-        .settings-summary dl{{grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:14px}}
+        .settings-summary dl{{grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:0}}
         .settings-summary dl>div{{min-width:0;padding:9px;background:#0b1521;border:1px solid #26374a;border-radius:7px}}
         .settings-summary dt{{font-size:.76rem;margin-bottom:4px}}
         .settings-summary dd{{font-size:.9rem}}
-        .settings-summary a{{display:inline-flex;align-items:center;padding:7px 10px;border:1px solid #3b746d;
+        .settings-summary a{{display:inline-flex;align-items:center;margin-top:10px;padding:7px 10px;border:1px solid #3b746d;
             border-radius:7px;text-decoration:none;font-weight:650;background:#153435}}
         .settings-account{{display:flex;align-items:center;justify-content:space-between;gap:12px}}
         .settings-account h2{{margin-bottom:2px}}
         .settings-account p,.settings-account form{{margin:0}}
+        .settings-account>div{{min-width:0;overflow-wrap:anywhere}}
+        .settings-account>button{{flex:none}}
         button.danger{{background:#a93444;border-color:#ee7182;color:#fff4f5}}
         .signout-dialog{{width:min(360px,calc(100% - 28px));padding:19px;background:#101b29;
             color:#e8f0fa;border:1px solid #44556b;border-radius:12px}}
@@ -486,13 +566,13 @@ class LocalSetup:
         }}
         .setup-step{{margin:0 0 4px;color:#89dace;font-size:.82rem;font-weight:650}}
         h1{{font-size:1.45rem;margin:0;line-height:1.2}} p{{color:#b9cada;margin:8px 0}} a{{color:#85e2d1}}
-        form{{display:grid;gap:9px;margin:12px 0}} form:last-child{{margin-bottom:0}}
+        form{{display:grid;gap:9px;margin:10px 0}} form:last-child{{margin-bottom:0}}
         label{{display:grid;gap:4px}} input,button{{font:inherit;padding:8px 10px;border-radius:7px;border:1px solid #47607a}}
         input{{width:100%;min-width:0}}
         input::placeholder{{color:#9aaabe;opacity:1}}
         button{{cursor:pointer;font-weight:650;background:#77dfc9;color:#0d2b30}}
         .setup-actions{{display:flex;flex-wrap:wrap;gap:7px}} .subtle,[data-browse-usb]{{background:#192b3d;color:#e4eef9}}
-        main details{{margin:10px 0;border-top:1px solid #30445c;padding-top:8px}}
+        main details{{margin:8px 0 0;border-top:1px solid #30445c;padding-top:8px}}
         summary{{cursor:pointer;color:#b9cada}}
         .storage-block{{border-top:1px solid #30445c;padding-top:10px;margin-top:12px}}
         .settings-card>.storage-block{{border:0;margin:0;padding:0}}
@@ -583,22 +663,24 @@ class LocalSetup:
         handler.send_response(status)
         handler.send_header("Content-Type", "text/html; charset=utf-8")
         handler.send_header("Cache-Control", "no-store")
+        handler.send_header("X-Content-Type-Options", "nosniff")
         handler.send_header("X-Frame-Options", "DENY")
         handler.send_header("Referrer-Policy", "same-origin")
         handler.send_header("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
                             "img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         handler.send_header("Content-Length", str(len(raw)))
         handler.end_headers()
-        handler.wfile.write(raw)
+        handler.write_body(raw)
 
     def gateway_form(self):
-        host = escape(self.settings.get("gateway", self.args.gateway), quote=True)
+        address = self.settings.get("gateway", self.args.gateway)
+        host = escape(address, quote=True)
         fields = setup_field("gateway", "Gateway IPv4 Address", "e.g. 192.168.1.254",
                              f'value="{host}" maxlength="15" required',
                              detail="192.168.1.254 is the usual AT&T default. Run ipconfig to check the Default Gateway on Windows.")
         fields += password_field("code", "BGW320 Device Access Code")
         return ('<p>Connect an AT&amp;T BGW320 to read device, connection, and firewall data.</p>'
-                + self.form("connect", fields, "Connect Gateway"))
+                + self.form("connect", fields, "Connect Gateway") + gateway_code_help(address, address_field=True))
 
     def encryption_form(self):
         pending = self.settings.get("pending")
@@ -754,6 +836,13 @@ class LocalSetup:
         storage = ("<p>Enter the Device Access Code to manage stored history.</p>" if needs_code else
                    self.storage_page() + unlock + ("" if protected else encryption))
         interval = "" if needs_code else self.polling_settings()
+        audit_options = "" if needs_code else (
+            '<details><summary>Audit History</summary>'
+            + self.form("audit-limit", setup_field(
+                "limit", "Recent Entries to Show", "e.g. 1000",
+                f'type="number" min="1" max="{MAX_AUDIT_LIMIT}" value="{self.audit_limit}" required',
+                detail="Recommended 1,000 entries. Older entries stay saved."), "Save Audit Limit")
+            + '</details>')
         username = escape(self.settings.get("username", ""))
         signout = (f'<dialog id="signout-dialog" class="signout-dialog" aria-labelledby="signout-title">'
                    '<h2 id="signout-title">Sign out of Home SIEM?</h2>'
@@ -763,7 +852,7 @@ class LocalSetup:
                    + '</div></dialog>')
         return ('<div class="settings-grid">'
                 f'<section class="settings-card settings-summary"><h2>Connection Status</h2>{details}{destination}</section>'
-                f'<section class="settings-card"><h2>Gateway</h2>{interval}{options}</section>'
+                f'<section class="settings-card"><h2>Gateway</h2>{interval}{options}{audit_options}</section>'
                 f'<section class="settings-card"><h2>Storage &amp; USB</h2>{storage}</section>'
                 f'<section class="settings-card settings-account"><div><h2>Local Account</h2><p>{username}</p></div>'
                 '<button class="danger" type="button" data-confirm-signout aria-haspopup="dialog">Sign Out</button>'
@@ -844,10 +933,12 @@ class LocalSetup:
                 if not valid or fields.get("username") != self.settings["username"]:
                     self.failures += 1
                     self.next_login = now + min(30, 2 ** min(self.failures - 1, 5))
+                    self.audit_sign_in("Failed")
                     raise ValueError("Incorrect username or password.")
                 if self.hasher.check_needs_rehash(self.settings["password"]):
                     self.save(password=self.hasher.hash(password))
                 self.failures = 0
+                self.audit_sign_in("Succeeded")
                 self.redirect(handler, "/setup" if stage != "done" else "/", login=True)
                 return
             session = self.session(handler)
@@ -868,7 +959,7 @@ class LocalSetup:
             if self.settings.get("pending") and action != "encrypt":
                 raise ValueError("Finish the pending encryption setup first.")
             if (stage == "done" and not self.settings.get("pending")
-                    and action in ("encrypt", "unlock", "clear-review", "clear-confirm", "poll-interval")
+                    and action in ("encrypt", "unlock", "clear-review", "clear-confirm", "poll-interval", "audit-limit")
                     and self.gateway_needs_code(handler)):
                 raise ValueError("Enter the Gateway Device Access Code first.")
             if action == "poll-interval" and stage == "done":
@@ -882,6 +973,16 @@ class LocalSetup:
                 if self.poller is not None:
                     self.poller.set_interval(seconds)
                 self.page(handler, f"Poll interval set to {seconds} seconds.")
+                return
+            if action == "audit-limit" and stage == "done":
+                try:
+                    limit = int(fields.get("limit", ""))
+                except ValueError:
+                    limit = 0
+                if not 1 <= limit <= MAX_AUDIT_LIMIT:
+                    raise ValueError(f"Enter an audit limit between 1 and {MAX_AUDIT_LIMIT:,}.")
+                self.save(audit_limit=limit)
+                self.page(handler, f"Audit will show the latest {limit:,} entries.")
                 return
             if action in ("clear-review", "clear-confirm") and stage == "done":
                 self.confirm_storage_action(handler, fields, session)

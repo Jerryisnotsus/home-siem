@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 
 from siem_detections import inventory_claims, is_local_address, latest_watch_inventory, resolve_watch_add, watch_target
 from siem_ip_organizations import public_ip
-from siem_workbench import comment_editor, device_comments
+from siem_workbench import DEFAULT_AUDIT_LIMIT, comment_editor, device_comments
 import siem_firewall
 
 
@@ -945,7 +945,7 @@ def watchlist_view(db, query):
     return f'<div id="watchlist">{panel}</div>'
 
 
-def read_page(path, route, query, token, can_connect_re550=False, re550_address=""):
+def read_page(path, route, query, token, can_connect_re550=False, re550_address="", audit_limit=DEFAULT_AUDIT_LIMIT):
     from siem_workbench import workspace_view
     page = selected_page(query)
     empty = '<p class="scope-note">Start the gateway poller to create history.</p>'
@@ -979,7 +979,7 @@ def read_page(path, route, query, token, can_connect_re550=False, re550_address=
                        "history-rules", "history-trusted", "history-audit"):
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='siem_audit'").fetchone():
                 return "", '<p class="scope-note">Start the updated poller to initialize these views.</p>', status
-            form, content = workspace_view(db, route, query, token, hasattr(path, "read_db"), page)
+            form, content = workspace_view(db, route, query, token, hasattr(path, "read_db"), page, audit_limit)
             form = action_toast(query.get("action_result", [""])[0][:300]) + form
         else:
             form, content = history_view(db, route, query, page, token, hasattr(path, "read_db"), re550_address)

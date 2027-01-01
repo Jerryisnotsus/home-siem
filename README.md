@@ -7,8 +7,9 @@ collector reads gateway device, NAT connection, and firewall pages.
 
 ## Windows quick start
 
-Use Python 3.11 on Windows, the tested setup. Open PowerShell in the downloaded or cloned
-project folder containing `home_siem.py` and run:
+Use an up-to-date Python 3.11 installation on Windows. SQLite comes with
+Python. Open PowerShell in the downloaded or cloned project folder containing
+`home_siem.py` and run:
 
 ```powershell
 python --version
@@ -19,11 +20,22 @@ python -m venv .venv
 ```
 
 Open [the local dashboard](http://127.0.0.1:8765) if the browser did not open.
-Create a local admin, connect a gateway, and choose your
-storage option. Your account uses Argon2id. Keep the PowerShell window open while
-using the app. Ctrl+C stops it. Closing the browser tab leaves it running. For
-the optional Windows app window, install the Microsoft Edge WebView2 Runtime if
-missing, then run:
+On a fresh install, Home SIEM starts empty and creates its SQLite data on this PC.
+
+1. Create a local admin account. Remember the exact capitalization of your username
+   and choose a password of at least 12 characters. Home SIEM stores an Argon2id hash.
+2. Connect to your home network, enter your BGW320 address and Device Access Code,
+   and choose **Connect Gateway**. The wizard checks the read-only gateway feeds.
+3. Choose regular SQLite storage or set up USB encryption. Read the storage
+   differences below before choosing.
+4. Sign in, enter the Device Access Code when prompted, and choose **Start Polling**.
+   Open **Source Health** to confirm that the device, connection, and firewall feeds
+   succeeded. Collecting the first snapshot can take a moment.
+
+Keep the PowerShell window open while using the app. Ctrl+C stops it. Closing
+the browser tab leaves it running. Use **Settings → Sign Out** to end your
+dashboard session. For the optional Windows app window, install the Microsoft
+Edge WebView2 Runtime if missing, then run:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install "pywebview>=6.2"
@@ -47,11 +59,18 @@ log-export methods are unsupported. The exact BGW320 firmware build used for
 live testing was not recorded. If device, NAT or firewall reads
 fail, check the address and code. **Connect Gateway** verifies the
 same read-only feeds used for polling and discards those initial reads.
-The local gateway may use HTTP on your LAN. Gateway codes stay in process
-memory and are never saved in the setup file. After signing in, enter the
-code on the Device Access Code screen to access real gateway history. **Settings** at the bottom of the sidebar shows
-the active source, polling and encryption status, and last successful
-collection time.
+The local gateway may use HTTP, which does not encrypt traffic on your LAN.
+Use it on a trusted home network. Home SIEM keeps the gateway code in process
+memory and does not save it in the setup file. After signing in, enter the
+code on the Device Access Code screen to access real gateway history.
+**Settings** at the bottom of the sidebar shows the gateway, polling and
+encryption status, and last successful collection time.
+
+The default Device Access Code is printed on the back of the BGW320. Use the
+current code if it was changed. On your home network, open **Where is the
+Device Access Code?** for a link to your gateway. The usual address is
+`http://192.168.1.254`. Look for **Device → Access Code** if your firmware
+shows it. See the [AT&T BGW320 management guide](https://www.att.com/device-support/article/152239/at%26t/bgw320/).
 
 If setup is interrupted, reopen the dashboard and sign in to resume. Use
 **Settings** to change the gateway address or enable encryption later. Existing
@@ -63,10 +82,17 @@ Use **Settings → Gateway → Change Poll Interval** to change dashboard-manage
 polling. It starts at 60 seconds by default. The app remembers updates
 locally, and feed errors still use backoff. Use **Detection Rules** for
 baseline days, spike thresholds, cooldown, and incident thresholds. Port is
-set with `dashboard --port`. History retention is 30 days, and timestamps are
-displayed in local time.
+set with `dashboard --port`. Gateway snapshot retention is 30 days and runs
+when the poller runs. Timestamps are displayed in local time.
 
 ### Database storage and clearing
+
+**Settings → Gateway → Audit History** controls how many recent user
+actions you can browse. The recommended setting is 1,000. Changing it keeps
+older entries saved. Dashboard sign-in results use the same storage as other
+audit records, including the encrypted vault when enabled. Audit entries report
+the sign-in result without storing the submitted username or password. The
+display limit and the 30-day gateway snapshot policy have separate effects.
 
 **Settings → Storage & USB** shows the active database size and how much SQLite can
 reuse. **Clear History** asks what to keep, then requires `CLEAR HISTORY` and
@@ -75,12 +101,34 @@ comments, and configuration are kept. You can also keep the watchlist and
 all device history. Clearing pauses polling and affects only the active
 database. Separate backups, exported CSVs, and capture files stay in place.
 
+### Reset a forgotten dashboard password
+
+Close Home SIEM completely. On the PC that hosts it, open PowerShell in the
+Home SIEM folder and run:
+
+```powershell
+.\.venv\Scripts\python.exe home_siem.py reset-password
+```
+
+Use `python` if you installed the dependencies outside the virtual environment.
+Enter the exact username you created during setup, including capitalization.
+Then enter your new password twice. The command hides the password as you type.
+You need write access to the local SIEM folder. The
+command replaces the local password hash and leaves your logs, gateway access
+code, and vault key as they were. Local file access is how this recovery works.
+Keep installations and backups in a Windows user folder you control, especially
+on shared PCs.
+
 ### Privacy and development
 
 Use Home SIEM only on networks you own or have authorization to monitor.
 IP addresses, MAC addresses, device names, and firewall events may identify
-people or devices. Review exports before sharing them. Home SIEM was built
-with AI assistance and tested on Windows.
+people or devices. Treat databases, setup files, USB key files, backups, and
+exports as private. Keep them out of repositories and shared folders.
+Home SIEM does not upload your activity to GitHub. An optional reverse-DNS
+lookup for a public IP uses your system's configured DNS resolver. Organization
+lookups use an optional local dataset. Home SIEM was built with AI assistance
+and tested on Windows.
 
 Home SIEM uses the [Home SIEM Public Credit License](LICENSE). Public releases
 and deployments must give prominent creator credit. The pinned
@@ -132,9 +180,18 @@ control operating-system paging, crash dumps, or third-party backups.
 .\.venv\Scripts\python.exe -B -m unittest discover -v
 ```
 
-Review the files staged for Git. The ignore rules cover generated databases,
-setup state, logs, captures, local archives, keys, and the local launcher.
-They do not retroactively remove anything already committed.
+For a clean first-run test on another PC, start with the GitHub source in a new
+folder. Use the quick start above and your own gateway settings. Check that
+sign-in is required, verify the **Source Health** cards after the first poll,
+and try **Sign Out**. If testing USB encryption, use your own USB key and
+verify that History Locked appears when the drive is disconnected.
+
+Publish the source from Git. Keep the contents of a running installation in
+your private folder. The ignore rules cover generated databases and sidecars,
+setup state, logs, captures, local backups, keys, and the local launcher. Run
+`git status --short` and `git diff --cached --name-only` before pushing.
+Git ignore rules apply to untracked files. Review previous commits and any
+uploaded release files before making a repository public.
 
 ## Standalone collector commands
 
@@ -369,16 +426,18 @@ encrypted journal entries are consolidated periodically while unlocked.
 Open a device from **Device History → Preview → View Device Timeline** for
 retained observations, addresses, related detections and same-poll connection
 matches. **Source Health** shows each source's coverage, latest success and gaps.
-**Incidents** groups alerts for the same reported device or subject on the same
-UTC day. Incident reviews keep their own notes, severity and verdict.
+**Incidents** can group alerts for the same reported device using the
+configured threshold and time window. You can also create an incident manually
+from selected alerts across devices. Incident reviews keep their own notes,
+severity and verdict.
 
 **Alerts → Detection Rules** controls spike thresholds and alert cooldowns.
 **Device History → Trusted Devices** manages MACs exempt from the New Device rule.
 **Firewall** shows
 configuration differences between successful reads. **Audit History** records
-dashboard edits and alert exports in the encrypted vault. Use the page controls
-to browse older saved actions. CSV exports are
-readable files outside the vault.
+dashboard sign-ins, user actions, and exports. Use the page controls to browse
+older entries within your configured display limit. CSV exports are readable
+files outside the vault.
 
 ## TP-Link RE550
 

@@ -55,11 +55,12 @@ def set_property(store, number, value):
 
 def attach_taskbar(window, shortcut, icon):
     properties = {
-        2: f'explorer.exe "{shortcut}"',
         3: f"{icon},0",
         4: "Home SIEM",
         5: APP_ID,
     }
+    if shortcut.is_file():
+        properties[2] = f'explorer.exe "{shortcut}"'
 
     def update(clear=False):
         store = c_void_p()

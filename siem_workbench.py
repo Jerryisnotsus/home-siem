@@ -35,6 +35,8 @@ ALERT_POLICY = (("baseline_days", "Baseline Days", 3, 28, "3", "1"),
                 ("cooldown_minutes", "Alert Cooldown Minutes", 0, 1440, "0", "1"))
 POLICY = ALERT_POLICY + INCIDENT_POLICY
 SEVERITIES = ("Low", "Medium", "High", "Critical")
+DEFAULT_AUDIT_LIMIT = 1000
+MAX_AUDIT_LIMIT = 100000
 
 
 def audit(db, stamp, action, details):
@@ -501,7 +503,7 @@ def config_history(db):
                  ("Observed","Setting","Previous","Current"),rows,"No changes found in retained configuration reads.")
 
 
-def workspace_view(db, route, query, token, sealed, page):
+def workspace_view(db, route, query, token, sealed, page, audit_limit):
     from siem_dashboard import cells, detail_dialog, display_mac, evidence_facts, local_time, page_bounds, pager
     from siem_dashboard import re550_available, table
 
@@ -513,7 +515,9 @@ def workspace_view(db, route, query, token, sealed, page):
         return "", source_health(db)
     if route == "history-audit":
         audit_filter = "FROM siem_audit WHERE action NOT IN ('Gateway Sign-In Attempted','Gateway Polling Failed')"
-        page, last_page, bounds = page_bounds(db, audit_filter, {}, page)
+        counted = f"FROM (SELECT 1 {audit_filter} LIMIT :audit_limit)"
+        page, last_page, bounds = page_bounds(db, counted, {"audit_limit": audit_limit}, page)
+        bounds["limit"] = min(bounds["limit"], audit_limit - bounds["offset"])
         rows = db.execute("""SELECT observed_at,
             CASE WHEN action IN ('Gateway Access Verified','Gateway Access Unverified')
                 THEN 'Gateway Sign-In Attempt' ELSE action END,
@@ -521,7 +525,9 @@ def workspace_view(db, route, query, token, sealed, page):
                 WHEN 'Gateway Access Unverified' THEN 'Unverified' ELSE details END
             """ + audit_filter + " ORDER BY observed_at DESC,id DESC LIMIT :limit OFFSET :offset", bounds).fetchall()
         export = form(token, "export", "<button>Export Alerts CSV</button>") if sealed else ""
-        description = "User actions, newest first." + (" CSV exports contain readable data." if sealed else "")
+        description = f"Up to {audit_limit:,} recent user actions, newest first."
+        if sealed:
+            description += " CSV exports contain readable data."
         activity = table("Activity", description, ("Time", "Action", "Details"),
                          ["<tr>" + cells((local_time(t), a, d)) + "</tr>" for t, a, d in rows], "No actions recorded yet.")
         return export, activity + pager(route, {}, page, last_page)
